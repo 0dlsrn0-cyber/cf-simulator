@@ -1,0 +1,1985 @@
+const DB_SHEETS = {
+  sites: 'Sites',
+  payments: 'PaymentItems',
+  units: 'MonthlyUnits',
+  settings: 'Settings',
+  unitTypes: 'UnitTypes',
+  unitTypePayments: 'UnitTypePayments',
+  unitsByType: 'MonthlyUnitsByType',
+};
+
+const HEADERS = {
+  Sites: ['siteId', 'displayName', 'baseDate', 'totalUnits', 'interestRate', 'salesAmount', 'balconyAmount', 'acAmount', 'commercialAmount', 'interestRateSanga', 'closedAt'],
+  PaymentItems: ['siteId', 'name', 'ratio', 'dueDate', 'totalAmount', 'isDeferred'],
+  MonthlyUnits: ['siteId', 'month', 'units'],
+  Settings: ['key', 'value'],
+  UnitTypes: ['siteId', 'typeName', 'units', 'kind'],
+  UnitTypePayments: ['siteId', 'typeName', 'paymentName', 'amountPerUnit'],
+  MonthlyUnitsByType: ['siteId', 'month', 'typeName', 'units'],
+};
+
+const SETTING_KEY_PASSWORD = 'editPassword';
+const DEFAULT_EDIT_PASSWORD = '880831';
+const SETTING_KEY_VIEW_PASSWORD = 'viewPassword';
+const DEFAULT_VIEW_PASSWORD = '1234';
+const SANGA_AUTO_FULL_BY_SITE = {
+  '용인고림': '2026-04',
+  '브레인6': '2026-04',
+};
+
+const CF_ROWS = {
+  baseDate: 2,
+  monthlySalesRate: 3,
+  salesAmount: 9,
+  balconyAmount: 10,
+  acAmount: 11,
+  commercialAmount: 15,
+  interestRate: 51,
+};
+
+const COL_BUDGET = 3;
+const COL_DATA_START = 7;
+
+function doGet(e) {
+  if (e && e.parameter && e.parameter.action) {
+    return apiHandle_(e);
+  }
+  return HtmlService.createTemplateFromFile('Index')
+    .evaluate()
+    .setTitle('CF 분석')
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+}
+
+function doPost(e) {
+  return apiHandle_(e);
+}
+
+function include(filename) {
+  if (!filename) return '';
+  return HtmlService.createHtmlOutputFromFile(filename).getContent();
+}
+
+function apiJson_(data) {
+  return ContentService
+    .createTextOutput(JSON.stringify(data))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function apiParseBody_(e) {
+  if (e && e.postData && e.postData.contents) {
+    try { return JSON.parse(e.postData.contents); } catch (err) { return {}; }
+  }
+  return {};
+}
+
+function apiHandle_(e) {
+  const params = (e && e.parameter) || {};
+  const body = apiParseBody_(e);
+  const action = String(params.action || body.action || '');
+  const arg = (key) => (body[key] !== undefined ? body[key] : params[key]);
+  try {
+    let result;
+    switch (action) {
+      case 'ping':
+        result = ping();
+        break;
+      case 'getAppData':
+      case 'getWebAppDataV2':
+        result = getWebAppDataV2();
+        break;
+      case 'getSiteAnalysis':
+        result = getSiteAnalysis(String(arg('siteId') || ''), Number(arg('months') || 72), Number(arg('rate') || 0));
+        break;
+      case 'verifyPassword':
+        result = verifyPassword(String(arg('password') || ''));
+        break;
+      case 'changePassword':
+        result = changePassword(String(arg('currentPassword') || ''), String(arg('newPassword') || ''));
+        break;
+      case 'verifyViewPassword':
+        result = verifyViewPassword(String(arg('password') || ''));
+        break;
+      case 'changeViewPassword':
+        result = changeViewPassword(String(arg('adminPassword') || ''), String(arg('newViewPassword') || ''));
+        break;
+      case 'saveSite': {
+        const payments = body.payments ? body.payments : (params.payments ? JSON.parse(params.payments) : []);
+        const site = body.site ? body.site : (params.site ? JSON.parse(params.site) : {});
+        result = saveSite(String(arg('password') || ''), site, payments);
+        break;
+      }
+      case 'savePayments': {
+        const payments = body.payments ? body.payments : (params.payments ? JSON.parse(params.payments) : []);
+        result = savePayments(String(arg('password') || ''), String(arg('siteId') || ''), payments);
+        break;
+      }
+      case 'saveMonthlyUnits': {
+        const rows = body.rows ? body.rows : (params.rows ? JSON.parse(params.rows) : []);
+        result = saveMonthlyUnits(String(arg('siteId') || ''), rows);
+        break;
+      }
+      case 'saveMonthlyUnitsByType': {
+        const entries = body.entries ? body.entries : (params.entries ? JSON.parse(params.entries) : []);
+        result = saveMonthlyUnitsByType(String(arg('password') || ''), String(arg('siteId') || ''), entries);
+        break;
+      }
+      case 'getSiteTypeData':
+        result = getSiteTypeData(String(arg('siteId') || ''));
+        break;
+      case 'deleteSite':
+        result = deleteSite(String(arg('password') || ''), String(arg('siteId') || ''));
+        break;
+      case 'closeSite':
+        result = closeSite(String(arg('password') || ''), String(arg('siteId') || ''), String(arg('closeMonth') || ''));
+        break;
+      case 'reopenSite':
+        result = reopenSite(String(arg('password') || ''), String(arg('siteId') || ''));
+        break;
+      default:
+        return apiJson_({ ok: false, error: 'Unknown action: ' + action });
+    }
+    return apiJson_({ ok: true, result });
+  } catch (err) {
+    return apiJson_({ ok: false, error: err && err.message ? err.message : String(err) });
+  }
+}
+
+function ping() {
+  const result = {
+    ok: true,
+    time: new Date().toISOString(),
+  };
+  console.log(JSON.stringify(result, null, 2));
+  return result;
+}
+
+function debugEnvironment() {
+  const result = {
+    ok: false,
+    activeSpreadsheetName: '',
+    activeSpreadsheetId: '',
+    configuredSpreadsheetId: '',
+    sheetNames: [],
+    error: '',
+    stack: '',
+  };
+
+  try {
+    const configuredId = PropertiesService.getScriptProperties().getProperty('SPREADSHEET_ID') || '';
+    result.configuredSpreadsheetId = configuredId;
+
+    const ss = getSpreadsheet_();
+    result.activeSpreadsheetName = ss.getName();
+    result.activeSpreadsheetId = ss.getId();
+    result.sheetNames = ss.getSheets().map((sheet) => sheet.getName());
+    result.ok = true;
+  } catch (error) {
+    result.error = error && error.message ? error.message : String(error);
+    result.stack = error && error.stack ? error.stack : '';
+  }
+
+  console.log(JSON.stringify(result, null, 2));
+  return result;
+}
+
+function testGetAppData() {
+  let result;
+  try {
+    const data = getAppData();
+    result = {
+      ok: true,
+      siteCount: data.sites.length,
+      siteNames: data.sites.map((site) => site.displayName),
+      todayMonth: data.todayMonth,
+    };
+  } catch (error) {
+    result = {
+      ok: false,
+      error: error && error.message ? error.message : String(error),
+      stack: error && error.stack ? error.stack : '',
+    };
+  }
+  console.log(JSON.stringify(result, null, 2));
+  return result;
+}
+
+function testWebAppDataV2() {
+  const raw = getWebAppDataV2();
+  const parsed = JSON.parse(raw);
+  const result = {
+    ok: true,
+    rawType: typeof raw,
+    rawLength: raw.length,
+    siteCount: parsed.sites.length,
+    siteNames: parsed.sites.map((site) => site.displayName),
+  };
+  console.log(JSON.stringify(result, null, 2));
+  return result;
+}
+
+function setupSheets() {
+  const ss = getSpreadsheet_();
+  Object.keys(HEADERS).forEach((sheetName) => {
+    const sheet = getOrCreateSheet_(ss, sheetName);
+    sheet.clear();
+    sheet.getRange(1, 1, 1, HEADERS[sheetName].length).setValues([HEADERS[sheetName]]);
+    sheet.setFrozenRows(1);
+  });
+  ensureSettingsSheet_();
+  return { ok: true, message: '기본 데이터 시트를 생성했습니다.' };
+}
+
+function initSettings() {
+  const sheet = ensureSettingsSheet_();
+  const result = {
+    ok: true,
+    sheetName: sheet.getName(),
+    rowCount: sheet.getLastRow(),
+    message: 'Settings 시트가 준비되었습니다. 초기 비밀번호: ' + DEFAULT_EDIT_PASSWORD,
+  };
+  console.log(JSON.stringify(result, null, 2));
+  return result;
+}
+
+function ensureSettingsSheet_() {
+  const ss = getSpreadsheet_();
+  let sheet = ss.getSheetByName(DB_SHEETS.settings);
+  if (!sheet) {
+    sheet = ss.insertSheet(DB_SHEETS.settings);
+    sheet.getRange(1, 1, 1, HEADERS.Settings.length).setValues([HEADERS.Settings]);
+    sheet.setFrozenRows(1);
+  }
+  const rows = getDataRows_(sheet);
+  const hasPassword = rows.some((row) => String(row[0]) === SETTING_KEY_PASSWORD);
+  if (!hasPassword) sheet.appendRow([SETTING_KEY_PASSWORD, DEFAULT_EDIT_PASSWORD]);
+  const hasViewPassword = rows.some((row) => String(row[0]) === SETTING_KEY_VIEW_PASSWORD);
+  if (!hasViewPassword) sheet.appendRow([SETTING_KEY_VIEW_PASSWORD, DEFAULT_VIEW_PASSWORD]);
+  return sheet;
+}
+
+function getEditPassword_() {
+  const ss = getSpreadsheet_();
+  const sheet = ss.getSheetByName(DB_SHEETS.settings);
+  if (sheet) {
+    const row = getDataRows_(sheet).find((r) => String(r[0]) === SETTING_KEY_PASSWORD);
+    if (row && row[1] !== '' && row[1] !== null && row[1] !== undefined) {
+      return String(row[1]);
+    }
+  }
+  const stored = PropertiesService.getScriptProperties().getProperty('EDIT_PASSWORD');
+  return stored || DEFAULT_EDIT_PASSWORD;
+}
+
+function setEditPassword_(password) {
+  const sheet = ensureSettingsSheet_();
+  const rows = getDataRows_(sheet);
+  const idx = rows.findIndex((r) => String(r[0]) === SETTING_KEY_PASSWORD);
+  if (idx >= 0) {
+    sheet.getRange(idx + 2, 2).setValue(password);
+  } else {
+    sheet.appendRow([SETTING_KEY_PASSWORD, password]);
+  }
+  PropertiesService.getScriptProperties().setProperty('EDIT_PASSWORD', password);
+}
+
+function verifyPassword(password) {
+  return { ok: String(password || '') === getEditPassword_() };
+}
+
+function changePassword(currentPassword, newPassword) {
+  if (String(currentPassword || '') !== getEditPassword_()) {
+    throw new Error('현재 비밀번호가 일치하지 않습니다.');
+  }
+  const next = String(newPassword || '').trim();
+  if (next.length < 4) throw new Error('새 비밀번호는 4자 이상이어야 합니다.');
+  setEditPassword_(next);
+  return { ok: true };
+}
+
+function requireAuth_(password) {
+  if (String(password || '') !== getEditPassword_()) {
+    throw new Error('비밀번호가 일치하지 않습니다.');
+  }
+}
+
+function getViewPassword_() {
+  ensureSettingsSheet_();
+  const ss = getSpreadsheet_();
+  const sheet = ss.getSheetByName(DB_SHEETS.settings);
+  if (sheet) {
+    const row = getDataRows_(sheet).find((r) => String(r[0]) === SETTING_KEY_VIEW_PASSWORD);
+    if (row && row[1] !== '' && row[1] !== null && row[1] !== undefined) {
+      return String(row[1]);
+    }
+  }
+  return DEFAULT_VIEW_PASSWORD;
+}
+
+function setViewPassword_(password) {
+  const sheet = ensureSettingsSheet_();
+  const rows = getDataRows_(sheet);
+  const idx = rows.findIndex((r) => String(r[0]) === SETTING_KEY_VIEW_PASSWORD);
+  if (idx >= 0) {
+    sheet.getRange(idx + 2, 2).setValue(password);
+  } else {
+    sheet.appendRow([SETTING_KEY_VIEW_PASSWORD, password]);
+  }
+}
+
+function verifyViewPassword(password) {
+  return { ok: String(password || '') === getViewPassword_() };
+}
+
+function changeViewPassword(adminPassword, newViewPassword) {
+  requireAuth_(adminPassword);
+  const next = String(newViewPassword || '').trim();
+  if (next.length < 4) throw new Error('새 잠금 비밀번호는 4자 이상이어야 합니다.');
+  setViewPassword_(next);
+  return { ok: true };
+}
+
+function saveSite(password, site, payments) {
+  requireAuth_(password);
+  const ss = getSpreadsheet_();
+  const siteSheet = getOrCreateSheet_(ss, DB_SHEETS.sites);
+  if (siteSheet.getLastRow() === 0) {
+    siteSheet.getRange(1, 1, 1, HEADERS.Sites.length).setValues([HEADERS.Sites]);
+    siteSheet.setFrozenRows(1);
+  }
+
+  let siteId = String((site && site.siteId) || '').trim();
+  const isNew = !siteId;
+  if (isNew) siteId = generateSiteId_(siteSheet, site.displayName || '');
+
+  const row = [
+    siteId,
+    String((site && site.displayName) || siteId),
+    site && site.baseDate ? toDateOnly_(new Date(site.baseDate)) : new Date(),
+    Number((site && site.totalUnits) || 0),
+    Number((site && site.interestRate) || 0.045),
+    Number((site && site.salesAmount) || 0),
+    Number((site && site.balconyAmount) || 0),
+    Number((site && site.acAmount) || 0),
+    Number((site && site.commercialAmount) || 0),
+    Number((site && site.interestRateSanga) || 0),
+    (site && site.closedAt) ? String(site.closedAt) : '',
+  ];
+
+  const existing = getDataRows_(siteSheet);
+  const idx = existing.findIndex((r) => String(r[0]) === siteId);
+  if (idx >= 0) {
+    siteSheet.getRange(idx + 2, 1, 1, row.length).setValues([row]);
+  } else {
+    siteSheet.appendRow(row);
+  }
+
+  if (Array.isArray(payments)) savePaymentsInternal_(siteId, payments);
+  return { ok: true, siteId, isNew };
+}
+
+function savePayments(password, siteId, payments) {
+  requireAuth_(password);
+  if (!siteId) throw new Error('현장 ID가 필요합니다.');
+  savePaymentsInternal_(String(siteId), Array.isArray(payments) ? payments : []);
+  return { ok: true };
+}
+
+function savePaymentsInternal_(siteId, payments) {
+  const ss = getSpreadsheet_();
+  const sheet = getOrCreateSheet_(ss, DB_SHEETS.payments);
+  if (sheet.getLastRow() === 0) {
+    sheet.getRange(1, 1, 1, HEADERS.PaymentItems.length).setValues([HEADERS.PaymentItems]);
+    sheet.setFrozenRows(1);
+  }
+  const existing = getDataRows_(sheet);
+  const kept = existing.filter((row) => String(row[0]) !== siteId);
+  const newRows = payments.map((p) => [
+    siteId,
+    String((p && p.name) || ''),
+    Number((p && p.ratio) || 0),
+    p && p.dueDate ? toDateOnly_(new Date(p.dueDate)) : '',
+    Number((p && p.totalAmount) || 0),
+    p && p.isDeferred ? 'TRUE' : 'FALSE',
+  ]);
+  sheet.clearContents();
+  sheet.getRange(1, 1, 1, HEADERS.PaymentItems.length).setValues([HEADERS.PaymentItems]);
+  writeRows_(sheet, kept.concat(newRows));
+}
+
+function closeSite(password, siteId, closeMonth) {
+  requireAuth_(password);
+  const targetId = String(siteId || '').trim();
+  if (!targetId) throw new Error('현장 ID가 필요합니다.');
+  const ss = getSpreadsheet_();
+  const siteSheet = ss.getSheetByName(DB_SHEETS.sites);
+  if (!siteSheet) throw new Error('Sites 시트가 없습니다.');
+  const rows = getDataRows_(siteSheet);
+  const idx = rows.findIndex((r) => String(r[0]) === targetId);
+  if (idx < 0) throw new Error('현장을 찾을 수 없습니다.');
+  const monthVal = closeMonth ? String(closeMonth) : formatMonth_(new Date());
+  const colClosedAt = HEADERS.Sites.indexOf('closedAt') + 1;
+  siteSheet.getRange(idx + 2, colClosedAt).setValue(monthVal);
+  return { ok: true, siteId: targetId, closedAt: monthVal };
+}
+
+function reopenSite(password, siteId) {
+  requireAuth_(password);
+  const targetId = String(siteId || '').trim();
+  if (!targetId) throw new Error('현장 ID가 필요합니다.');
+  const ss = getSpreadsheet_();
+  const siteSheet = ss.getSheetByName(DB_SHEETS.sites);
+  if (!siteSheet) throw new Error('Sites 시트가 없습니다.');
+  const rows = getDataRows_(siteSheet);
+  const idx = rows.findIndex((r) => String(r[0]) === targetId);
+  if (idx < 0) throw new Error('현장을 찾을 수 없습니다.');
+  const colClosedAt = HEADERS.Sites.indexOf('closedAt') + 1;
+  siteSheet.getRange(idx + 2, colClosedAt).setValue('');
+  return { ok: true, siteId: targetId };
+}
+
+function deleteSite(password, siteId) {
+  requireAuth_(password);
+  const targetId = String(siteId || '').trim();
+  if (!targetId) throw new Error('현장 ID가 필요합니다.');
+  const ss = getSpreadsheet_();
+
+  const siteSheet = ss.getSheetByName(DB_SHEETS.sites);
+  if (siteSheet) {
+    const rows = getDataRows_(siteSheet);
+    const idx = rows.findIndex((r) => String(r[0]) === targetId);
+    if (idx >= 0) siteSheet.deleteRow(idx + 2);
+  }
+
+  [DB_SHEETS.payments, DB_SHEETS.units].forEach((name) => {
+    const sheet = ss.getSheetByName(name);
+    if (!sheet) return;
+    const headers = HEADERS[name];
+    const rows = getDataRows_(sheet).filter((r) => String(r[0]) !== targetId);
+    sheet.clearContents();
+    sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+    writeRows_(sheet, rows);
+  });
+
+  return { ok: true };
+}
+
+function generateSiteId_(siteSheet, displayName) {
+  const taken = new Set(getDataRows_(siteSheet).map((r) => String(r[0])));
+  const base = String(displayName || '').replace(/\s+/g, '').slice(0, 20) || 'site';
+  if (!taken.has(base)) return base;
+  for (let i = 2; i < 1000; i += 1) {
+    const candidate = `${base}_${i}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+  return `site_${Date.now()}`;
+}
+
+function importConvertedWorkbook() {
+  const ss = getSpreadsheet_();
+  setupSheets();
+
+  const cfSheets = ss.getSheets()
+    .map((sheet) => sheet.getName())
+    .filter((name) => name.endsWith('CF') && name !== 'CF');
+
+  const sitesRows = [];
+  const paymentRows = [];
+  const unitRows = [];
+
+  cfSheets.forEach((cfName) => {
+    const siteId = cfName.slice(0, -2);
+    const cfSheet = ss.getSheetByName(cfName);
+    const siteSheet = ss.getSheetByName(siteId);
+    if (!cfSheet || !siteSheet) return;
+
+    const siteParsed = parseSiteSheet_(siteSheet, siteId);
+    const cfParsed = parseCfSheet_(cfSheet);
+    const totalUnits = siteParsed.totalUnits || 1;
+
+    sitesRows.push([
+      siteId,
+      siteParsed.displayName || siteId,
+      toDateOnly_(cfParsed.baseDate || cfParsed.firstMonth || new Date()),
+      totalUnits,
+      cfParsed.interestRate || 0.045,
+      cfParsed.salesAmount || 0,
+      cfParsed.balconyAmount || 0,
+      cfParsed.acAmount || 0,
+      cfParsed.commercialAmount || 0,
+    ]);
+
+    siteParsed.payments.forEach((item) => {
+      paymentRows.push([
+        siteId,
+        item.name,
+        item.ratio,
+        item.dueDate ? toDateOnly_(item.dueDate) : '',
+        item.totalAmount,
+        item.isDeferred ? 'TRUE' : 'FALSE',
+      ]);
+    });
+
+    cfParsed.months.forEach((month, idx) => {
+      const rate = cfParsed.monthlySalesRates[idx] || 0;
+      const units = Math.round(rate * totalUnits);
+      unitRows.push([siteId, formatMonth_(month), units]);
+    });
+  });
+
+  writeRows_(ss.getSheetByName(DB_SHEETS.sites), sitesRows);
+  writeRows_(ss.getSheetByName(DB_SHEETS.payments), paymentRows);
+  writeRows_(ss.getSheetByName(DB_SHEETS.units), unitRows);
+
+  return { ok: true, message: `${sitesRows.length}개 현장을 가져왔습니다.` };
+}
+
+function getAppData() {
+  const sites = loadSites_();
+  const allUnits = loadAllMonthlyUnits_();
+  const allTypes = loadAllUnitTypes_();
+  const allTypePayments = loadAllUnitTypePayments_();
+  const allByType = loadAllMonthlyUnitsByType_();
+  const todayMonth = formatMonth_(new Date());
+  return {
+    sites: sites.map((site) => serializeSiteWithSummary_(site, {
+      legacyUnits: allUnits[site.siteId] || {},
+      types: allTypes[site.siteId] || [],
+      typePayments: allTypePayments[site.siteId] || {},
+      monthlyByType: allByType[site.siteId] || {},
+    }, todayMonth)),
+    todayMonth,
+  };
+}
+
+function loadAllMonthlyUnits_() {
+  const sheet = getSpreadsheet_().getSheetByName(DB_SHEETS.units);
+  const result = {};
+  if (!sheet) return result;
+  getDataRows_(sheet).forEach((row) => {
+    const siteId = String(row[0]);
+    if (!result[siteId]) result[siteId] = {};
+    result[siteId][normalizeMonthKey_(row[1])] = Number(row[2] || 0);
+  });
+  return result;
+}
+
+function loadAllUnitTypes_() {
+  const sheet = getSpreadsheet_().getSheetByName(DB_SHEETS.unitTypes);
+  const result = {};
+  if (!sheet) return result;
+  getDataRows_(sheet).forEach((r) => {
+    const siteId = String(r[0]);
+    if (!result[siteId]) result[siteId] = [];
+    result[siteId].push({
+      typeName: String(r[1]),
+      units: Number(r[2] || 0),
+      kind: String(r[3] || '아파트') || '아파트',
+    });
+  });
+  return result;
+}
+
+function loadAllUnitTypePayments_() {
+  const sheet = getSpreadsheet_().getSheetByName(DB_SHEETS.unitTypePayments);
+  const result = {};
+  if (!sheet) return result;
+  getDataRows_(sheet).forEach((r) => {
+    const siteId = String(r[0]);
+    const typeName = String(r[1]);
+    const paymentName = String(r[2]);
+    if (!result[siteId]) result[siteId] = {};
+    if (!result[siteId][typeName]) result[siteId][typeName] = {};
+    result[siteId][typeName][paymentName] = Number(r[3] || 0);
+  });
+  return result;
+}
+
+function loadAllMonthlyUnitsByType_() {
+  const sheet = getSpreadsheet_().getSheetByName(DB_SHEETS.unitsByType);
+  const result = {};
+  if (!sheet) return result;
+  getDataRows_(sheet).forEach((r) => {
+    const siteId = String(r[0]);
+    const month = normalizeMonthKey_(r[1]);
+    const typeName = String(r[2]);
+    if (!result[siteId]) result[siteId] = {};
+    if (!result[siteId][month]) result[siteId][month] = {};
+    result[siteId][month][typeName] = Number(r[3] || 0);
+  });
+  return result;
+}
+
+function hasTypeData_(ctx) {
+  return ctx
+    && ctx.types && ctx.types.length > 0
+    && ctx.typePayments && Object.keys(ctx.typePayments).length > 0;
+}
+
+function filterMonthlyByType_(monthlyByType, predicate) {
+  const result = {};
+  Object.keys(monthlyByType || {}).forEach((month) => {
+    if (predicate(month)) result[month] = monthlyByType[month];
+  });
+  return result;
+}
+
+function serializeSiteWithSummary_(site, ctx, todayMonth) {
+  const base = serializeSite_(site);
+  const months = buildMonths_(site.baseDate, 72);
+  const interestRate = site.interestRate || 0.045;
+  let totalIncomeFull = site.payments.reduce((s, p) => s + Number(p.totalAmount || 0), 0);
+
+  let actualSold = 0;
+  let dfCurrent;
+  let dfTarget;
+  let usedTypeData = false;
+  let totalIncomeFullApt = 0;
+  let totalIncomeFullSanga = 0;
+  let totalIncomeCurrentApt = 0;
+  let totalIncomeCurrentSanga = 0;
+
+  let actualSoldApt = 0;
+  let actualSoldSanga = 0;
+  let totalUnitsApt = 0;
+  let totalUnitsSanga = 0;
+  if (hasTypeData_(ctx)) {
+    usedTypeData = true;
+    const safeMonthly = ctx.monthlyByType || {};
+    const monthlyByTypeCurrent = filterMonthlyByType_(safeMonthly, (m) => m <= todayMonth);
+    ctx.types.forEach((t) => {
+      const isSanga = (t.kind || '아파트') === '상가';
+      let typeSold = 0;
+      let hasData = false;
+      Object.keys(safeMonthly).forEach((month) => {
+        const u = Number((safeMonthly[month] || {})[t.typeName] || 0);
+        if (u > 0) hasData = true;
+        if (month <= todayMonth) typeSold += u;
+      });
+      if (!hasData && t.units > 0) typeSold = t.units;
+      else typeSold = Math.min(typeSold, t.units);
+      actualSold += typeSold;
+      if (isSanga) {
+        actualSoldSanga += typeSold;
+        totalUnitsSanga += Number(t.units || 0);
+      } else {
+        actualSoldApt += typeSold;
+        totalUnitsApt += Number(t.units || 0);
+      }
+    });
+    dfCurrent = simulateWithTypeUnits_(site, monthlyByTypeCurrent, ctx.types, ctx.typePayments, interestRate, months).df;
+    dfTarget = simulateWithTypeUnits_(site, safeMonthly, ctx.types, ctx.typePayments, interestRate, months).df;
+    const dfFull = simulateWithTypeUnits_(site, {}, ctx.types, ctx.typePayments, interestRate, months).df;
+    totalIncomeFullApt = dfFull.reduce((s, r) => s + Number(r.incomeApt || 0), 0);
+    totalIncomeFullSanga = dfFull.reduce((s, r) => s + Number(r.incomeSanga || 0), 0);
+    totalIncomeFull = totalIncomeFullApt + totalIncomeFullSanga;
+    totalIncomeCurrentApt = dfCurrent.reduce((s, r) => s + Number(r.incomeApt || 0), 0);
+    totalIncomeCurrentSanga = dfCurrent.reduce((s, r) => s + Number(r.incomeSanga || 0), 0);
+  } else {
+    const unitsBySite = ctx && ctx.legacyUnits ? ctx.legacyUnits : {};
+    const monthlyUnitsAll = months.map((m) => Number(unitsBySite[m] || 0));
+    const monthlyUnitsCurrent = months.map((m, idx) => (m <= todayMonth ? monthlyUnitsAll[idx] : 0));
+    months.forEach((month, idx) => { if (month <= todayMonth) actualSold += monthlyUnitsAll[idx]; });
+    dfCurrent = simulateWithMonthlyUnits_(site, monthlyUnitsCurrent, interestRate, months);
+    dfTarget = simulateWithMonthlyUnits_(site, monthlyUnitsAll, interestRate, months);
+  }
+
+  if (actualSold > site.totalUnits) actualSold = site.totalUnits;
+
+  const totalIncomeAtCurrentRate = dfCurrent.reduce((s, r) => s + Number(r.income || 0), 0);
+  const totalIncomeRealized = dfCurrent.reduce((s, r) => s + (r.month <= todayMonth ? Number(r.income || 0) : 0), 0);
+  const totalIncomeRemaining = Math.max(0, totalIncomeAtCurrentRate - totalIncomeRealized);
+  const totalIncomeAtTarget = dfTarget.reduce((s, r) => s + Number(r.income || 0), 0);
+
+  return {
+    ...base,
+    actualSold,
+    salesRate: site.totalUnits > 0 ? round1_(actualSold / site.totalUnits * 100) : 0,
+    actualSoldApt,
+    actualSoldSanga,
+    totalUnitsApt,
+    totalUnitsSanga,
+    salesRateApt: totalUnitsApt > 0 ? round1_(actualSoldApt / totalUnitsApt * 100) : 0,
+    salesRateSanga: totalUnitsSanga > 0 ? round1_(actualSoldSanga / totalUnitsSanga * 100) : 0,
+    totalIncomeFull,
+    totalIncomeAtCurrentRate,
+    totalIncomeAtTarget,
+    totalIncomeRealized,
+    totalIncomeRemaining,
+    totalIncomeFullApt,
+    totalIncomeFullSanga,
+    totalIncomeCurrentApt,
+    totalIncomeCurrentSanga,
+    totalSalesAmount: totalIncomeFull,
+    paymentCount: site.payments.length,
+    usesTypeData: usedTypeData,
+  };
+}
+
+function getWebAppDataV2() {
+  const result = getAppData();
+  console.log(JSON.stringify({
+    ok: true,
+    fn: 'getWebAppDataV2',
+    siteCount: result.sites.length,
+    siteNames: result.sites.map((site) => site.displayName),
+    todayMonth: result.todayMonth,
+  }, null, 2));
+  return JSON.stringify(result);
+}
+
+function getSiteAnalysis(siteId, nMonths, interestRate) {
+  const sites = loadSites_();
+  const site = sites.find((item) => item.siteId === siteId);
+  if (!site) throw new Error('현장을 찾을 수 없습니다.');
+
+  const months = buildMonths_(site.baseDate, Number(nMonths || 72));
+  const todayMonth = formatMonth_(new Date());
+  const rate = Number(interestRate || site.interestRate);
+
+  const types = loadUnitTypes_(siteId);
+  const typePayments = loadUnitTypePayments_(siteId);
+  const monthlyByType = loadMonthlyUnitsByType_(siteId);
+  const useTypeData = hasTypeData_({ types, typePayments, monthlyByType });
+
+  let df;
+  let dfCurrent;
+  let monthlyUnits;
+
+  let dfFull = null;
+  if (useTypeData) {
+    const monthlyByTypeCurrent = filterMonthlyByType_(monthlyByType, (m) => m <= todayMonth);
+    const targetResult = simulateWithTypeUnits_(site, monthlyByType, types, typePayments, rate, months);
+    const currentResult = simulateWithTypeUnits_(site, monthlyByTypeCurrent, types, typePayments, rate, months);
+    const fullResult = simulateWithTypeUnits_(site, {}, types, typePayments, rate, months);
+    df = targetResult.df;
+    dfCurrent = currentResult.df;
+    dfFull = fullResult.df;
+    monthlyUnits = targetResult.monthlyUnitsTotal;
+  } else {
+    const savedUnits = loadMonthlyUnits_(siteId);
+    monthlyUnits = months.map((month) => Number(savedUnits[month] || 0));
+    const monthlyUnitsCurrent = months.map((m, idx) => (m <= todayMonth ? monthlyUnits[idx] : 0));
+    df = simulateWithMonthlyUnits_(site, monthlyUnits, rate, months);
+    dfCurrent = simulateWithMonthlyUnits_(site, monthlyUnitsCurrent, rate, months);
+  }
+
+  const currentIndex = months.indexOf(todayMonth);
+  const actualCutoffIndex = currentIndex >= 0 ? currentIndex : Math.min(months.length - 1, findLastActiveIndex_(df));
+  const actualSold = actualCutoffIndex >= 0
+    ? monthlyUnits.slice(0, actualCutoffIndex + 1).reduce((sum, value) => sum + Number(value || 0), 0)
+    : 0;
+  const remainingUnits = Math.max(0, site.totalUnits - actualSold);
+  const currentRow = currentIndex >= 0 ? df[currentIndex] : df[Math.max(0, actualCutoffIndex)];
+
+  const rows = df
+    .filter((row) => row.units > 0 || row.income > 0 || row.interest > 0)
+    .map((row) => {
+      const rowMonthIndex = months.indexOf(row.month);
+      const visibleCumulative = rowMonthIndex <= actualCutoffIndex ? row.cumulativeUnits : actualSold;
+      return {
+        month: row.month,
+        units: row.units,
+        cumulativeUnits: visibleCumulative,
+        remainingUnits: Math.max(0, site.totalUnits - visibleCumulative),
+        incomeEok: round2_(row.income / 1e8),
+        interestEok: round2_(row.interest / 1e8),
+      };
+    });
+
+  const totalIncomeFull = dfFull
+    ? dfFull.reduce((s, r) => s + Number(r.income || 0), 0)
+    : site.payments.reduce((s, p) => s + Number(p.totalAmount || 0), 0);
+  const totalIncomeAtCurrentRate = dfCurrent.reduce((s, r) => s + Number(r.income || 0), 0);
+
+  let typeBreakdown = null;
+  if (useTypeData) {
+    typeBreakdown = types.map((t) => {
+      let soldTarget = 0;
+      let soldCurrent = 0;
+      let hasData = false;
+      Object.keys(monthlyByType).forEach((month) => {
+        const u = Number((monthlyByType[month] || {})[t.typeName] || 0);
+        if (u > 0) hasData = true;
+        soldTarget += u;
+        if (month <= todayMonth) soldCurrent += u;
+      });
+      const isAutoFull = !hasData && t.units > 0;
+      if (isAutoFull) {
+        soldCurrent = t.units;
+        soldTarget = t.units;
+      } else {
+        soldTarget = Math.min(soldTarget, t.units);
+        soldCurrent = Math.min(soldCurrent, t.units);
+      }
+      const unitPriceTotal = Object.values(typePayments[t.typeName] || {})
+        .reduce((s, v) => s + Number(v || 0), 0);
+      return {
+        typeName: t.typeName,
+        kind: t.kind || '아파트',
+        totalUnits: t.units,
+        soldUnits: soldCurrent,
+        targetUnits: soldTarget,
+        remainingUnits: Math.max(0, t.units - soldCurrent),
+        salesRate: t.units > 0 ? round1_(soldCurrent / t.units * 100) : 0,
+        unitPriceEok: round2_(unitPriceTotal / 1e8),
+        isAutoFull,
+      };
+    });
+  }
+
+  return JSON.stringify({
+    site: serializeSite_(site),
+    months,
+    monthlyUnits,
+    rows,
+    typeBreakdown,
+    summary: {
+      totalIncomeFullEok: round1_(totalIncomeFull / 1e8),
+      totalIncomeAtCurrentRateEok: round1_(totalIncomeAtCurrentRate / 1e8),
+      totalIncomeAtTargetEok: round1_(sum_(df, 'income') / 1e8),
+      totalIncomeFullAptEok: round1_((dfFull ? dfFull.reduce((s, r) => s + Number(r.incomeApt || 0), 0) : 0) / 1e8),
+      totalIncomeFullSangaEok: round1_((dfFull ? dfFull.reduce((s, r) => s + Number(r.incomeSanga || 0), 0) : 0) / 1e8),
+      totalIncomeCurrentAptEok: round1_(dfCurrent.reduce((s, r) => s + Number(r.incomeApt || 0), 0) / 1e8),
+      totalIncomeCurrentSangaEok: round1_(dfCurrent.reduce((s, r) => s + Number(r.incomeSanga || 0), 0) / 1e8),
+      actualSoldApt: useTypeData ? (typeBreakdown || []).filter((t) => t.kind !== '상가').reduce((s, t) => s + Number(t.soldUnits || 0), 0) : 0,
+      actualSoldSanga: useTypeData ? (typeBreakdown || []).filter((t) => t.kind === '상가').reduce((s, t) => s + Number(t.soldUnits || 0), 0) : 0,
+      totalUnitsApt: useTypeData ? (typeBreakdown || []).filter((t) => t.kind !== '상가').reduce((s, t) => s + Number(t.totalUnits || 0), 0) : 0,
+      totalUnitsSanga: useTypeData ? (typeBreakdown || []).filter((t) => t.kind === '상가').reduce((s, t) => s + Number(t.totalUnits || 0), 0) : 0,
+      totalInterestEok: round1_(sum_(df, 'interest') / 1e8),
+      currentInterestEok: round2_((currentRow ? currentRow.interest : 0) / 1e8),
+      currentMonth: currentRow ? currentRow.month : todayMonth,
+      actualSold,
+      actualSalesRate: site.totalUnits > 0 ? round1_(actualSold / site.totalUnits * 100) : 0,
+      remainingUnits,
+      usesTypeData: useTypeData,
+    },
+  });
+}
+
+function saveMonthlyUnitsByType(password, siteId, entries) {
+  requireAuth_(password);
+  if (!siteId) throw new Error('현장 ID가 필요합니다.');
+  const ss = getSpreadsheet_();
+  ensureTypeSheets();
+  const sheet = ss.getSheetByName(DB_SHEETS.unitsByType);
+  const targetId = String(siteId);
+  const kept = getDataRows_(sheet).filter((r) => String(r[0]) !== targetId);
+  const next = (entries || [])
+    .filter((e) => e && e.month && e.typeName && Number(e.units) > 0)
+    .map((e) => [targetId, String(e.month), String(e.typeName), Number(e.units || 0)]);
+  sheet.clearContents();
+  sheet.getRange(1, 1, 1, HEADERS.MonthlyUnitsByType.length).setValues([HEADERS.MonthlyUnitsByType]);
+  writeRows_(sheet, kept.concat(next));
+  return { ok: true, rowsSaved: next.length };
+}
+
+function getSiteTypeData(siteId) {
+  if (!siteId) throw new Error('현장 ID가 필요합니다.');
+  const types = loadUnitTypes_(siteId);
+  const monthlyByType = loadMonthlyUnitsByType_(siteId);
+  const entries = [];
+  Object.keys(monthlyByType).forEach((month) => {
+    Object.keys(monthlyByType[month]).forEach((typeName) => {
+      entries.push({ month, typeName, units: Number(monthlyByType[month][typeName] || 0) });
+    });
+  });
+  return JSON.stringify({ types, entries });
+}
+
+function saveMonthlyUnits(siteId, rows) {
+  const ss = getSpreadsheet_();
+  const sheet = ss.getSheetByName(DB_SHEETS.units);
+  const existing = getDataRows_(sheet);
+  const kept = existing.filter((row) => row[0] !== siteId);
+  const nextRows = kept.concat((rows || []).map((row) => [siteId, row.month, Number(row.units || 0)]));
+
+  sheet.clearContents();
+  sheet.getRange(1, 1, 1, HEADERS.MonthlyUnits.length).setValues([HEADERS.MonthlyUnits]);
+  writeRows_(sheet, nextRows);
+  return { ok: true };
+}
+
+function getSpreadsheet_() {
+  const configuredId = PropertiesService.getScriptProperties().getProperty('SPREADSHEET_ID');
+  if (configuredId) return SpreadsheetApp.openById(configuredId);
+  const active = SpreadsheetApp.getActiveSpreadsheet();
+  if (!active) throw new Error('스프레드시트에 바인딩하거나 Script Properties에 SPREADSHEET_ID를 설정하세요.');
+  return active;
+}
+
+function getOrCreateSheet_(ss, name) {
+  return ss.getSheetByName(name) || ss.insertSheet(name);
+}
+
+function writeRows_(sheet, rows) {
+  if (!rows.length) return;
+  sheet.getRange(sheet.getLastRow() + 1, 1, rows.length, rows[0].length).setValues(rows);
+}
+
+function getDataRows_(sheet) {
+  const lastRow = sheet.getLastRow();
+  const lastCol = sheet.getLastColumn();
+  if (lastRow < 2) return [];
+  return sheet.getRange(2, 1, lastRow - 1, lastCol).getValues();
+}
+
+function loadSites_() {
+  const ss = getSpreadsheet_();
+  const siteSheet = ss.getSheetByName(DB_SHEETS.sites);
+  const paymentSheet = ss.getSheetByName(DB_SHEETS.payments);
+  if (!siteSheet || !paymentSheet) return [];
+
+  const paymentsBySite = {};
+  getDataRows_(paymentSheet).forEach((row) => {
+    const item = {
+      siteId: String(row[0]),
+      name: String(row[1] || ''),
+      ratio: Number(row[2] || 0),
+      ...parsePaymentDueDateCell_(row[3]),
+      totalAmount: Number(row[4] || 0),
+      isDeferred: String(row[5]).toUpperCase() === 'TRUE',
+    };
+    if (!paymentsBySite[item.siteId]) paymentsBySite[item.siteId] = [];
+    paymentsBySite[item.siteId].push(item);
+  });
+
+  return getDataRows_(siteSheet).map((row) => ({
+    siteId: String(row[0]),
+    displayName: String(row[1] || row[0]),
+    baseDate: new Date(row[2]),
+    totalUnits: Number(row[3] || 0),
+    interestRate: Number(row[4] || 0.045),
+    salesAmount: Number(row[5] || 0),
+    balconyAmount: Number(row[6] || 0),
+    acAmount: Number(row[7] || 0),
+    commercialAmount: Number(row[8] || 0),
+    interestRateSanga: Number(row[9] || 0),
+    closedAt: row[10] ? normalizeMonthKey_(row[10]) : '',
+    payments: paymentsBySite[String(row[0])] || [],
+  }));
+}
+
+function serializeSite_(site) {
+  return {
+    ...site,
+    baseDate: site.baseDate ? Utilities.formatDate(new Date(site.baseDate), Session.getScriptTimeZone(), 'yyyy-MM-dd') : '',
+    payments: (site.payments || []).map((item) => ({
+      ...item,
+      dueDate: serializePaymentDueDate_(item),
+    })),
+  };
+}
+
+function loadMonthlyUnits_(siteId) {
+  const sheet = getSpreadsheet_().getSheetByName(DB_SHEETS.units);
+  const result = {};
+  if (!sheet) return result;
+  getDataRows_(sheet).forEach((row) => {
+    if (String(row[0]) === siteId) result[normalizeMonthKey_(row[1])] = Number(row[2] || 0);
+  });
+  return result;
+}
+
+function testMonthlyUnits(siteId) {
+  const sites = loadSites_();
+  const targetSiteId = siteId || (sites[0] && sites[0].siteId);
+  const units = targetSiteId ? loadMonthlyUnits_(targetSiteId) : {};
+  const result = {
+    ok: true,
+    siteId: targetSiteId || '',
+    monthCount: Object.keys(units).length,
+    sample: Object.keys(units).slice(0, 12).map((month) => ({ month, units: units[month] })),
+  };
+  console.log(JSON.stringify(result, null, 2));
+  return result;
+}
+
+function simulateWithTypeUnits_(site, monthlyByType, unitTypes, paymentsByType, interestRate, months) {
+  const n = months.length;
+  const typeNames = unitTypes.map((t) => t.typeName);
+  const typeCap = {};
+  const typeKind = {};
+  unitTypes.forEach((t) => {
+    typeCap[t.typeName] = Number(t.units || 0);
+    typeKind[t.typeName] = (t.kind || '아파트') === '상가' ? '상가' : '아파트';
+  });
+
+  const monthlyUnitsByType = {};
+  typeNames.forEach((t) => { monthlyUnitsByType[t] = Array(n).fill(0); });
+  const safeMonthlyByType = monthlyByType || {};
+  months.forEach((month, idx) => {
+    const data = safeMonthlyByType[month] || {};
+    typeNames.forEach((t) => {
+      monthlyUnitsByType[t][idx] = Number(data[t] || 0);
+    });
+  });
+
+  const sangaAutoMonth = SANGA_AUTO_FULL_BY_SITE[site.siteId] || '';
+  const sangaAutoIdx = sangaAutoMonth ? months.indexOf(sangaAutoMonth) : -1;
+  typeNames.forEach((t) => {
+    const hasData = monthlyUnitsByType[t].some((u) => u > 0);
+    if (!hasData && typeCap[t] > 0) {
+      let targetIdx = 0;
+      if (typeKind[t] === '상가' && sangaAutoIdx >= 0) targetIdx = sangaAutoIdx;
+      monthlyUnitsByType[t][targetIdx] = typeCap[t];
+    }
+  });
+
+  const cumulativeByType = {};
+  typeNames.forEach((t) => {
+    cumulativeByType[t] = [];
+    let sum = 0;
+    monthlyUnitsByType[t].forEach((u, idx) => {
+      sum += u;
+      cumulativeByType[t][idx] = Math.min(sum, typeCap[t] || sum);
+    });
+  });
+
+  const income = Array(n).fill(0);
+  const incomeApt = Array(n).fill(0);
+  const incomeSanga = Array(n).fill(0);
+  const addIncome = (idx, kind, amount) => {
+    income[idx] += amount;
+    if (kind === '상가') incomeSanga[idx] += amount;
+    else incomeApt[idx] += amount;
+  };
+  const aptTypeCapSum = typeNames.filter((t) => typeKind[t] !== '상가').reduce((s, t) => s + (typeCap[t] || 0), 0);
+  const sangaTypeCapSum = typeNames.filter((t) => typeKind[t] === '상가').reduce((s, t) => s + (typeCap[t] || 0), 0);
+  site.payments.forEach((item) => {
+    const isCommercialItem = String(item.name || '').indexOf('상가-') === 0;
+    const amountByType = {};
+    let matchedSum = 0;
+    typeNames.forEach((t) => {
+      const amt = Number((paymentsByType[t] && paymentsByType[t][item.name]) || 0);
+      amountByType[t] = amt;
+      matchedSum += amt > 0 ? 1 : 0;
+    });
+    // fallback: 매칭되는 타입이 없는데 totalAmount > 0이면 typeCap 비율로 자동 분배
+    const itemTotal = Number(item.totalAmount || 0);
+    if (matchedSum === 0 && itemTotal > 0) {
+      const targetCapSum = isCommercialItem ? sangaTypeCapSum : aptTypeCapSum;
+      if (targetCapSum > 0) {
+        typeNames.forEach((t) => {
+          const isSangaType = typeKind[t] === '상가';
+          if (isSangaType !== isCommercialItem) return;
+          amountByType[t] = itemTotal * ((typeCap[t] || 0) / targetCapSum) / (typeCap[t] || 1);
+        });
+      }
+    }
+
+    if (item.name.indexOf('계약금') >= 0 && !item.isDeferred && !item.dueDate) {
+      typeNames.forEach((t) => {
+        const k = typeKind[t];
+        monthlyUnitsByType[t].forEach((units, idx) => {
+          addIncome(idx, k, units * amountByType[t]);
+        });
+      });
+      return;
+    }
+    if (item.name.indexOf('계약금') >= 0 && !item.isDeferred) return;
+
+    let idx;
+    if (!item.dueDate) {
+      idx = 0;
+    } else {
+      idx = monthIndex_(item.dueDate, site.baseDate);
+      if (idx < 0) idx = 0;
+    }
+    if (idx < n) {
+      typeNames.forEach((t) => {
+        addIncome(idx, typeKind[t], cumulativeByType[t][idx] * amountByType[t]);
+      });
+    }
+  });
+
+  const balanceMonth = findBalanceMonth_(site.payments, site.baseDate, n);
+  const midItems = site.payments
+    .filter((item) => item.name.indexOf('중도금') >= 0)
+    .sort((a, b) => (a.dueDate ? a.dueDate.getTime() : 0) - (b.dueDate ? b.dueDate.getTime() : 0));
+
+  const interestRateSanga = Number(site.interestRateSanga || 0);
+  const closedIdx = site.closedAt ? months.indexOf(String(site.closedAt)) : -1;
+  let outstandingApt = 0;
+  let outstandingSanga = 0;
+  const interest = Array(n).fill(0);
+  for (let m = 0; m < n; m += 1) {
+    midItems.forEach((item) => {
+      let dueIdx;
+      if (!item.dueDate) {
+        dueIdx = 0;
+      } else {
+        dueIdx = monthIndex_(item.dueDate, site.baseDate);
+        if (dueIdx < 0) dueIdx = 0;
+      }
+      if (dueIdx === m) {
+        typeNames.forEach((t) => {
+          const amt = Number((paymentsByType[t] && paymentsByType[t][item.name]) || 0);
+          const add = cumulativeByType[t][m] * amt;
+          if (typeKind[t] === '상가') outstandingSanga += add;
+          else outstandingApt += add;
+        });
+      }
+    });
+    const isClosed = closedIdx >= 0 && m > closedIdx;
+    if (m <= balanceMonth && !isClosed) {
+      interest[m] = (outstandingApt * interestRate + outstandingSanga * interestRateSanga) / 12;
+    }
+    if (m === balanceMonth || (closedIdx >= 0 && m === closedIdx)) {
+      outstandingApt = 0;
+      outstandingSanga = 0;
+    }
+  }
+
+  const monthlyUnitsTotal = months.map((_, idx) =>
+    typeNames.reduce((sum, t) => sum + monthlyUnitsByType[t][idx], 0)
+  );
+  const cumulativeUnitsTotal = months.map((_, idx) =>
+    typeNames.reduce((sum, t) => sum + cumulativeByType[t][idx], 0)
+  );
+
+  return {
+    df: months.map((month, idx) => ({
+      month,
+      units: monthlyUnitsTotal[idx],
+      cumulativeUnits: Math.round(cumulativeUnitsTotal[idx]),
+      income: income[idx],
+      incomeApt: incomeApt[idx],
+      incomeSanga: incomeSanga[idx],
+      interest: interest[idx],
+    })),
+    monthlyUnitsTotal,
+  };
+}
+
+function simulateWithMonthlyUnits_(site, monthlyUnits, interestRate, months) {
+  const n = monthlyUnits.length;
+  const totalUnits = site.totalUnits || 1;
+  const cumulativeUnits = [];
+  monthlyUnits.reduce((sum, value, idx) => {
+    cumulativeUnits[idx] = sum + Number(value || 0);
+    return cumulativeUnits[idx];
+  }, 0);
+
+  const income = Array(n).fill(0);
+  site.payments.forEach((item) => {
+    const perUnit = Number(item.totalAmount || 0) / totalUnits;
+    if (item.name.indexOf('계약금') >= 0 && !item.isDeferred && !item.dueDate) {
+      monthlyUnits.forEach((units, idx) => income[idx] += units * perUnit);
+      return;
+    }
+    if (item.name.indexOf('계약금') >= 0 && !item.isDeferred) return;
+    let idx;
+    if (!item.dueDate) {
+      idx = 0;
+    } else {
+      idx = monthIndex_(item.dueDate, site.baseDate);
+      if (idx < 0) idx = 0;
+    }
+    if (idx < n) income[idx] += Math.min(cumulativeUnits[idx], totalUnits) * perUnit;
+  });
+
+  const balanceMonth = findBalanceMonth_(site.payments, site.baseDate, n);
+  const midItems = site.payments
+    .filter((item) => item.name.indexOf('중도금') >= 0)
+    .sort((a, b) => (a.dueDate ? a.dueDate.getTime() : 0) - (b.dueDate ? b.dueDate.getTime() : 0));
+
+  const closedIdx = site.closedAt ? months.indexOf(String(site.closedAt)) : -1;
+  let outstanding = 0;
+  const interest = Array(n).fill(0);
+  for (let m = 0; m < n; m += 1) {
+    midItems.forEach((item) => {
+      let dueIdx;
+      if (!item.dueDate) {
+        dueIdx = 0;
+      } else {
+        dueIdx = monthIndex_(item.dueDate, site.baseDate);
+        if (dueIdx < 0) dueIdx = 0;
+      }
+      if (dueIdx === m) {
+        const perUnit = Number(item.totalAmount || 0) / totalUnits;
+        outstanding += Math.min(cumulativeUnits[m], totalUnits) * perUnit;
+      }
+    });
+    const isClosed = closedIdx >= 0 && m > closedIdx;
+    if (m <= balanceMonth && !isClosed) interest[m] = outstanding * interestRate / 12;
+    if (m === balanceMonth || (closedIdx >= 0 && m === closedIdx)) outstanding = 0;
+  }
+
+  return months.map((month, idx) => ({
+    month,
+    units: Number(monthlyUnits[idx] || 0),
+    cumulativeUnits: Math.round(cumulativeUnits[idx] || 0),
+    income: income[idx],
+    interest: interest[idx],
+  }));
+}
+
+function parseSiteSheet_(sheet, siteId) {
+  const lastRow = sheet.getLastRow();
+  const lastCol = sheet.getLastColumn();
+  if (lastRow < 4 || lastCol < 3) {
+    return { displayName: siteId, totalUnits: 0, payments: [], types: [], typePayments: [], commercialPayments: [] };
+  }
+  const values = sheet.getRange(1, 1, lastRow, lastCol).getValues();
+  const row2 = values[1] || [];
+  const row3 = values[2] || [];
+  const displayName = row2[0] ? String(row2[0]).trim().replace(/\n/g, ' ') : siteId;
+
+  const schedule = [];
+  for (let j = 2; j < lastCol; j += 1) {
+    let ratio = Number(row2[j]);
+    if (isNaN(ratio) || ratio <= 0) continue;
+    if (ratio > 1) ratio = ratio / 100;
+    if (ratio > 1) continue;
+    const rawName = row3[j];
+    const name = String(rawName || '').trim().replace(/\n/g, ' ');
+    if (!name) continue;
+    if (['합계', '합 계'].indexOf(name) >= 0) continue;
+    const dueDate = parseDateFromText_(name);
+    schedule.push({
+      unitPriceCol: j,
+      totalAmountCol: j + 1,
+      name: name.replace(/\s*\(.*?\)/g, '').trim(),
+      ratio,
+      dueDate,
+      isDeferred: name.indexOf('잔금') >= 0 && name.indexOf('계약금') >= 0,
+    });
+  }
+  if (schedule.length === 0) {
+    return { displayName, totalUnits: 0, payments: [], types: [], typePayments: [], commercialPayments: [] };
+  }
+
+  const dataRows = [];
+  let dataStarted = false;
+  let aptEndRow = -1;
+  for (let i = 3; i < values.length; i += 1) {
+    const row = values[i];
+    const typeName = String(row[1] || '').trim().replace(/\n/g, ' ');
+    const units = Number(row[2] || 0);
+    if (typeName && units > 0) {
+      dataRows.push({ row: i, typeName, units });
+      dataStarted = true;
+    } else if (dataStarted) {
+      aptEndRow = i;
+      break;
+    }
+  }
+
+  let totalRow = null;
+  let totalUnits = 0;
+  if (dataRows.length > 0) {
+    const lastDataRow = dataRows[dataRows.length - 1].row;
+    for (let i = lastDataRow + 1; i < Math.min(values.length, lastDataRow + 5); i += 1) {
+      const row = values[i];
+      const typeName = String(row[1] || '').trim();
+      const units = Number(row[2] || 0);
+      if (!typeName && units > 0) {
+        totalRow = i;
+        totalUnits = units;
+        break;
+      }
+    }
+  }
+  if (!totalUnits) totalUnits = dataRows.reduce((sum, dr) => sum + dr.units, 0);
+
+  const aggByType = {};
+  const typeOrder = [];
+  dataRows.forEach((dr) => {
+    if (!aggByType[dr.typeName]) {
+      aggByType[dr.typeName] = { units: 0, totalAmounts: {} };
+      typeOrder.push(dr.typeName);
+    }
+    aggByType[dr.typeName].units += dr.units;
+    schedule.forEach((sch) => {
+      const totalAmt = Number(values[dr.row][sch.totalAmountCol] || 0);
+      aggByType[dr.typeName].totalAmounts[sch.name] =
+        (aggByType[dr.typeName].totalAmounts[sch.name] || 0) + totalAmt;
+    });
+  });
+
+  const types = typeOrder.map((typeName) => ({
+    typeName,
+    units: aggByType[typeName].units,
+    kind: '아파트',
+  }));
+
+  const typePayments = [];
+  typeOrder.forEach((typeName) => {
+    const agg = aggByType[typeName];
+    schedule.forEach((sch) => {
+      const amountPerUnit = agg.units > 0 ? (agg.totalAmounts[sch.name] || 0) / agg.units : 0;
+      typePayments.push({
+        typeName,
+        paymentName: sch.name,
+        amountPerUnit,
+      });
+    });
+  });
+
+  const payments = schedule.map((sch) => {
+    let totalAmount = 0;
+    if (totalRow !== null) {
+      totalAmount = Number(values[totalRow][sch.totalAmountCol] || 0);
+    } else {
+      totalAmount = dataRows.reduce((sum, dr) => sum + Number(values[dr.row][sch.totalAmountCol] || 0), 0);
+    }
+    return {
+      name: sch.name,
+      ratio: sch.ratio,
+      dueDate: sch.dueDate,
+      isDeferred: sch.isDeferred,
+      totalAmount,
+    };
+  });
+
+  // ===== 상가 섹션 파싱 =====
+  const commercial = parseCommercialSection_(values, aptEndRow >= 0 ? aptEndRow : (dataRows.length ? dataRows[dataRows.length - 1].row + 1 : 3), schedule, lastCol);
+  if (commercial.types.length > 0) {
+    commercial.types.forEach((t) => types.push(t));
+    commercial.typePayments.forEach((tp) => typePayments.push(tp));
+    totalUnits += commercial.totalUnits;
+  }
+
+  return { displayName, totalUnits, payments, types, typePayments, commercialPayments: commercial.payments };
+}
+
+function normalizeTypeName_(raw) {
+  if (raw == null || raw === '') return '';
+  if (raw instanceof Date) {
+    const y = raw.getFullYear();
+    const m = String(raw.getMonth() + 1).padStart(2, '0');
+    const d = String(raw.getDate()).padStart(2, '0');
+    return `${y}${m}${d}`;
+  }
+  if (typeof raw === 'number') {
+    return Number.isInteger(raw) ? String(raw) : String(raw);
+  }
+  return String(raw).trim().replace(/\n/g, ' ');
+}
+
+function parseCommercialSection_(values, startRow, aptSchedule, lastCol) {
+  const empty = { types: [], typePayments: [], payments: [], totalUnits: 0 };
+
+  let markerRow = -1;
+  for (let i = startRow; i < Math.min(values.length, startRow + 30); i += 1) {
+    const cellA = normalizeTypeName_((values[i] || [])[0]);
+    if (cellA === '상가') { markerRow = i; break; }
+  }
+  if (markerRow < 0) return empty;
+
+  const markerRowVals = values[markerRow] || [];
+  const ownSchedule = [];
+  for (let j = 2; j < lastCol; j += 1) {
+    const txt = String(markerRowVals[j] || '').trim().replace(/\n/g, ' ');
+    if (!txt) continue;
+    if (txt === '상가' || ['합계', '합 계', '분양률'].indexOf(txt) >= 0) continue;
+    if (txt.indexOf('계약금') < 0 && txt.indexOf('중도금') < 0 && txt.indexOf('잔금') < 0) continue;
+    const dueDate = parseDateFromText_(txt);
+    ownSchedule.push({
+      unitPriceCol: j,
+      totalAmountCol: j + 1,
+      name: '상가-' + txt.replace(/\s*\(.*?\)/g, '').trim(),
+      dueDate,
+      ratio: 0,
+      isDeferred: false,
+    });
+  }
+
+  const useSchedule = ownSchedule.length > 0
+    ? ownSchedule
+    : aptSchedule.map((s) => Object.assign({}, s, { name: '상가-' + s.name }));
+
+  const unitRows = [];
+  let unitIdx = 0;
+  for (let i = markerRow + 1; i < values.length; i += 1) {
+    const row = values[i] || [];
+    let typeName = normalizeTypeName_(row[0]);
+    const units = Number(row[2] || 0);
+    if (!typeName) {
+      if (unitRows.length > 0) break;
+      continue;
+    }
+    if (units <= 0) continue;
+    if (typeName === '상가') continue;
+    unitIdx += 1;
+    if (/^\d{8}$/.test(typeName)) {
+      typeName = `상가-${String(unitIdx).padStart(3, '0')}`;
+    }
+    unitRows.push({ row: i, typeName, units });
+  }
+  if (unitRows.length === 0) return empty;
+
+  const types = [];
+  const typePayments = [];
+  let totalUnits = 0;
+  unitRows.forEach((ur) => {
+    types.push({ typeName: ur.typeName, units: ur.units, kind: '상가' });
+    totalUnits += ur.units;
+    useSchedule.forEach((sch) => {
+      const totalAmt = Number(values[ur.row][sch.totalAmountCol] || 0);
+      const amountPerUnit = ur.units > 0 ? totalAmt / ur.units : 0;
+      typePayments.push({
+        typeName: ur.typeName,
+        paymentName: sch.name,
+        amountPerUnit,
+      });
+    });
+  });
+
+  const payments = useSchedule.map((sch) => ({
+    name: sch.name,
+    ratio: 0,
+    dueDate: sch.dueDate,
+    isDeferred: false,
+    totalAmount: unitRows.reduce((sum, ur) => sum + Number(values[ur.row][sch.totalAmountCol] || 0), 0),
+  }));
+
+  return { types, typePayments, payments, totalUnits };
+}
+
+function ensureTypeSheets() {
+  const ss = getSpreadsheet_();
+  [DB_SHEETS.unitTypes, DB_SHEETS.unitTypePayments, DB_SHEETS.unitsByType].forEach((name) => {
+    let sheet = ss.getSheetByName(name);
+    if (!sheet) {
+      sheet = ss.insertSheet(name);
+      sheet.getRange(1, 1, 1, HEADERS[name].length).setValues([HEADERS[name]]);
+      sheet.setFrozenRows(1);
+    } else if (sheet.getLastRow() === 0) {
+      sheet.getRange(1, 1, 1, HEADERS[name].length).setValues([HEADERS[name]]);
+      sheet.setFrozenRows(1);
+    }
+  });
+  return { ok: true, message: 'UnitTypes / UnitTypePayments / MonthlyUnitsByType 시트를 준비했습니다.' };
+}
+
+function importUnitTypes() {
+  const ss = getSpreadsheet_();
+  ensureTypeSheets();
+
+  const sites = loadSites_();
+  const candidateSiteIds = sites.map((s) => s.siteId);
+
+  const typeRows = [];
+  const typePaymentRows = [];
+  const sitesProcessed = [];
+  const perSiteDetail = [];
+  const commercialPaymentsBySite = {};
+
+  candidateSiteIds.forEach((siteId) => {
+    const siteSheet = ss.getSheetByName(siteId);
+    if (!siteSheet) {
+      perSiteDetail.push({ siteId, status: 'NO_SITE_SHEET', extractedTypes: 0 });
+      return;
+    }
+    let parsed;
+    try {
+      parsed = parseSiteSheet_(siteSheet, siteId);
+    } catch (e) {
+      perSiteDetail.push({ siteId, status: 'PARSE_ERROR', error: e && e.message ? e.message : String(e) });
+      return;
+    }
+    parsed.types.forEach((t) => typeRows.push([siteId, t.typeName, Number(t.units || 0), t.kind || '아파트']));
+    parsed.typePayments.forEach((tp) => typePaymentRows.push([siteId, tp.typeName, tp.paymentName, Number(tp.amountPerUnit || 0)]));
+    if (parsed.commercialPayments && parsed.commercialPayments.length > 0) {
+      commercialPaymentsBySite[siteId] = parsed.commercialPayments;
+    }
+    sitesProcessed.push(siteId);
+    const aptTypes = parsed.types.filter((t) => t.kind !== '상가');
+    const sangaTypes = parsed.types.filter((t) => t.kind === '상가');
+    perSiteDetail.push({
+      siteId,
+      status: parsed.types.length > 0 ? 'OK' : 'NO_TYPES_FOUND',
+      extractedTypes: parsed.types.length,
+      aptCount: aptTypes.length,
+      sangaCount: sangaTypes.length,
+      sangaUnits: sangaTypes.reduce((sum, t) => sum + Number(t.units || 0), 0),
+      typeNames: parsed.types.map((t) => `${t.typeName}(${t.units}${t.kind === '상가' ? '·상가' : ''})`),
+      extractedTypePayments: parsed.typePayments.length,
+      commercialPaymentItems: (parsed.commercialPayments || []).length,
+    });
+  });
+
+  const typesSheet = ss.getSheetByName(DB_SHEETS.unitTypes);
+  const paymentsSheet = ss.getSheetByName(DB_SHEETS.unitTypePayments);
+
+  const existingTypes = getDataRows_(typesSheet).filter((r) => sitesProcessed.indexOf(String(r[0])) < 0);
+  const existingPayments = getDataRows_(paymentsSheet).filter((r) => sitesProcessed.indexOf(String(r[0])) < 0);
+
+  typesSheet.clearContents();
+  typesSheet.getRange(1, 1, 1, HEADERS.UnitTypes.length).setValues([HEADERS.UnitTypes]);
+  writeRows_(typesSheet, existingTypes.concat(typeRows));
+
+  paymentsSheet.clearContents();
+  paymentsSheet.getRange(1, 1, 1, HEADERS.UnitTypePayments.length).setValues([HEADERS.UnitTypePayments]);
+  writeRows_(paymentsSheet, existingPayments.concat(typePaymentRows));
+
+  const commercialMergeResult = mergeCommercialPaymentItems_(commercialPaymentsBySite);
+
+  const result = {
+    ok: true,
+    sitesProcessed,
+    typeCount: typeRows.length,
+    typePaymentCount: typePaymentRows.length,
+    commercialMerge: commercialMergeResult,
+    message: `${sitesProcessed.length}개 현장에서 타입 ${typeRows.length}건, 단가 ${typePaymentRows.length}건 import. 상가 차수 ${commercialMergeResult.addedRows}건 PaymentItems에 merge.`,
+    perSiteDetail,
+    candidateSiteIds,
+  };
+  console.log(JSON.stringify(result, null, 2));
+  return result;
+}
+
+function mergeCommercialPaymentItems_(commercialBySite) {
+  const ss = getSpreadsheet_();
+  const sheet = ss.getSheetByName(DB_SHEETS.payments);
+  if (!sheet) return { addedRows: 0, sites: [] };
+  if (sheet.getLastRow() === 0) {
+    sheet.getRange(1, 1, 1, HEADERS.PaymentItems.length).setValues([HEADERS.PaymentItems]);
+    sheet.setFrozenRows(1);
+  }
+
+  const targetSiteIds = Object.keys(commercialBySite);
+  if (targetSiteIds.length === 0) return { addedRows: 0, sites: [] };
+
+  const existing = getDataRows_(sheet);
+  const kept = existing.filter((row) => {
+    const sid = String(row[0] || '');
+    const name = String(row[1] || '');
+    if (targetSiteIds.indexOf(sid) < 0) return true;
+    return name.indexOf('상가-') !== 0;
+  });
+
+  const addRows = [];
+  targetSiteIds.forEach((siteId) => {
+    commercialBySite[siteId].forEach((p) => {
+      addRows.push([
+        siteId,
+        String(p.name || ''),
+        Number(p.ratio || 0),
+        p.dueDate ? toDateOnly_(new Date(p.dueDate)) : '',
+        Number(p.totalAmount || 0),
+        p.isDeferred ? 'TRUE' : 'FALSE',
+      ]);
+    });
+  });
+
+  sheet.clearContents();
+  sheet.getRange(1, 1, 1, HEADERS.PaymentItems.length).setValues([HEADERS.PaymentItems]);
+  writeRows_(sheet, kept.concat(addRows));
+
+  return {
+    addedRows: addRows.length,
+    sites: targetSiteIds.map((sid) => ({ siteId: sid, paymentCount: commercialBySite[sid].length })),
+  };
+}
+
+function clearImportedTypes() {
+  const ss = getSpreadsheet_();
+  [DB_SHEETS.unitTypes, DB_SHEETS.unitTypePayments].forEach((name) => {
+    const sheet = ss.getSheetByName(name);
+    if (!sheet) return;
+    sheet.clearContents();
+    sheet.getRange(1, 1, 1, HEADERS[name].length).setValues([HEADERS[name]]);
+  });
+  const result = { ok: true, message: 'UnitTypes / UnitTypePayments 비웠습니다. MonthlyUnitsByType은 보존됩니다.' };
+  console.log(JSON.stringify(result, null, 2));
+  return result;
+}
+
+function listSheets() {
+  const ss = getSpreadsheet_();
+  const names = ss.getSheets().map((s) => ({
+    name: s.getName(),
+    rows: s.getLastRow(),
+    cols: s.getLastColumn(),
+    endsWithCF: s.getName().endsWith('CF') && s.getName() !== 'CF',
+  }));
+  const cfMatches = names.filter((n) => n.endsWithCF).map((n) => ({ cf: n.name, siteId: n.name.slice(0, -2) }));
+  const siteSheetExists = cfMatches.map((m) => ({
+    ...m,
+    siteSheetExists: ss.getSheets().some((s) => s.getName() === m.siteId),
+  }));
+  const result = {
+    ok: true,
+    spreadsheetName: ss.getName(),
+    sheetCount: names.length,
+    sheets: names,
+    cfSheetsForImport: siteSheetExists,
+    note: 'importUnitTypes는 endsWithCF 시트들을 찾아서, 그 이름에서 끝 2글자(CF)를 뗀 이름의 시트를 현장 시트로 사용합니다.',
+  };
+  console.log(JSON.stringify(result, null, 2));
+  return result;
+}
+
+function diagnoseSite(siteId) {
+  const sites = loadSites_();
+  const targets = siteId ? sites.filter((s) => s.siteId === siteId) : sites;
+  const todayMonth = formatMonth_(new Date());
+  const detail = targets.map((s) => {
+    const types = loadUnitTypes_(s.siteId);
+    const typePayments = loadUnitTypePayments_(s.siteId);
+    const monthlyByType = loadMonthlyUnitsByType_(s.siteId);
+    const useTypeData = hasTypeData_({ types, typePayments, monthlyByType });
+    let reason = 'OK (타입별 정확 계산 적용)';
+    if (!useTypeData) {
+      if (types.length === 0) reason = '❌ UnitTypes에 이 현장 데이터 없음 → importUnitTypes 실행 필요';
+      else if (Object.keys(typePayments).length === 0) reason = '❌ UnitTypePayments에 이 현장 데이터 없음 → importUnitTypes 실행 필요';
+      else if (Object.keys(monthlyByType).length === 0) reason = '❌ MonthlyUnitsByType에 분양 데이터 없음 → 일부 타입이라도 입력하면 나머지는 자동 완판 가정';
+    }
+    return {
+      siteId: s.siteId,
+      displayName: s.displayName,
+      typeCount: types.length,
+      typeNames: types.map((t) => `${t.typeName}(${t.units})`),
+      typePaymentTypeCount: Object.keys(typePayments).length,
+      monthlyEntries: Object.values(monthlyByType).reduce((sum, byType) => sum + Object.keys(byType).length, 0),
+      useTypeData,
+      reason,
+    };
+  });
+  const result = { ok: true, todayMonth, siteCount: detail.length, sites: detail };
+  console.log(JSON.stringify(result, null, 2));
+  return result;
+}
+
+function inspectMissing() {
+  const targets = ['양주11', '양주12', '브레인2', '동래사적'];
+  const results = targets.map((siteId) => {
+    try {
+      return inspectSiteSheet(siteId);
+    } catch (e) {
+      return { ok: false, siteId, error: e && e.message ? e.message : String(e) };
+    }
+  });
+  console.log('=== inspectMissing 요약 ===');
+  console.log(JSON.stringify(results, null, 2));
+  return results;
+}
+
+function inspectMonthlyEntries() {
+  const targets = ['용인고림', '브레인6'];
+  const result = targets.map((siteId) => {
+    const data = loadMonthlyUnitsByType_(siteId) || {};
+    const entries = [];
+    Object.keys(data).forEach((month) => {
+      Object.keys(data[month] || {}).forEach((typeName) => {
+        const u = Number(data[month][typeName] || 0);
+        if (u > 0) entries.push({ month, typeName, units: u });
+      });
+    });
+    return { siteId, entryCount: entries.length, entries };
+  });
+  console.log(JSON.stringify(result, null, 2));
+  return result;
+}
+
+function clearMonthlyEntriesFor(siteId) {
+  const ss = getSpreadsheet_();
+  const sheet = ss.getSheetByName(DB_SHEETS.unitsByType);
+  if (!sheet) return { ok: false, error: 'MonthlyUnitsByType 시트가 없습니다.' };
+  const rows = getDataRows_(sheet);
+  const kept = rows.filter((r) => String(r[0]) !== String(siteId));
+  const removed = rows.length - kept.length;
+  sheet.clearContents();
+  sheet.getRange(1, 1, 1, HEADERS.MonthlyUnitsByType.length).setValues([HEADERS.MonthlyUnitsByType]);
+  writeRows_(sheet, kept);
+  const result = { ok: true, siteId, removedRows: removed };
+  console.log(JSON.stringify(result, null, 2));
+  return result;
+}
+
+function clearMonthlyEntriesYonginGorim() { return clearMonthlyEntriesFor('용인고림'); }
+function clearMonthlyEntriesBrain6() { return clearMonthlyEntriesFor('브레인6'); }
+
+function inspectInterest() {
+  const sites = loadSites_();
+  const todayMonth = formatMonth_(new Date());
+  const out = sites.map((site) => {
+    const months = buildMonths_(site.baseDate, 72);
+    const types = loadUnitTypes_(site.siteId);
+    const typePayments = loadUnitTypePayments_(site.siteId);
+    const monthlyByType = loadMonthlyUnitsByType_(site.siteId);
+    const ctx = { types, typePayments, monthlyByType };
+    let interest = [];
+    let mids = [];
+    let balanceMonth = -1;
+    let dfTargetTotal = 0;
+    let dfCurrentTotal = 0;
+    if (hasTypeData_(ctx)) {
+      const monthlyByTypeCurrent = filterMonthlyByType_(monthlyByType, (m) => m <= todayMonth);
+      const tgt = simulateWithTypeUnits_(site, monthlyByType, types, typePayments, site.interestRate || 0.045, months);
+      const cur = simulateWithTypeUnits_(site, monthlyByTypeCurrent, types, typePayments, site.interestRate || 0.045, months);
+      interest = tgt.df.map((x) => ({ month: x.month, interest: x.interest, income: x.income }));
+      dfTargetTotal = tgt.df.reduce((s, r) => s + r.income, 0);
+      dfCurrentTotal = cur.df.reduce((s, r) => s + r.income, 0);
+      mids = site.payments
+        .filter((p) => p.name.indexOf('중도금') >= 0)
+        .map((p) => ({
+          name: p.name,
+          dueDate: p.dueDate ? Utilities.formatDate(new Date(p.dueDate), Session.getScriptTimeZone(), 'yyyy-MM-dd') : null,
+          totalAmount: p.totalAmount,
+          isCommercial: String(p.name || '').indexOf('상가-') === 0,
+        }));
+      balanceMonth = findBalanceMonth_(site.payments, site.baseDate, months.length);
+    }
+
+    // 차수 매칭 진단 - PaymentItems의 각 차수가 UnitTypePayments에 있는 타입 비율
+    const paymentMatch = site.payments.map((p) => {
+      const matched = types.filter((t) => typePayments[t.typeName] && typePayments[t.typeName][p.name] !== undefined && typePayments[t.typeName][p.name] !== 0);
+      const isCommercial = String(p.name || '').indexOf('상가-') === 0;
+      return {
+        paymentName: p.name,
+        totalAmountEok: Math.round((p.totalAmount || 0) / 1e6) / 100,
+        isCommercial,
+        matchedTypes: matched.length,
+        totalTypes: types.length,
+        missingTypeNames: types.filter((t) => !typePayments[t.typeName] || typePayments[t.typeName][p.name] === undefined).map((t) => t.typeName).slice(0, 5),
+      };
+    });
+
+    const siteRawTotalEok = Math.round(site.payments.reduce((s, p) => s + Number(p.totalAmount || 0), 0) / 1e6) / 100;
+    const todayRow = interest.find((r) => r.month === todayMonth);
+    const range = interest.filter((r) => r.month >= '2025-04' && r.month <= '2026-12').map((r) => ({
+      month: r.month,
+      interestEok: Math.round(r.interest / 1e6) / 100,
+      incomeEok: Math.round(r.income / 1e6) / 100,
+    }));
+    return {
+      siteId: site.siteId,
+      baseDate: Utilities.formatDate(new Date(site.baseDate), Session.getScriptTimeZone(), 'yyyy-MM-dd'),
+      interestRate: site.interestRate,
+      interestRateSanga: site.interestRateSanga,
+      balanceMonth,
+      balanceMonthLabel: balanceMonth >= 0 && balanceMonth < months.length ? months[balanceMonth] : '-',
+      todayMonthInterestEok: todayRow ? Math.round(todayRow.interest / 1e6) / 100 : 0,
+      // === 정합성 검증 ===
+      siteRawTotalEok,                                              // site.payments.totalAmount 합 = 100% 메인
+      dfTargetTotalEok: Math.round(dfTargetTotal / 1e6) / 100,      // dfTarget 시뮬 = 100% 메인이어야
+      dfCurrentTotalEok: Math.round(dfCurrentTotal / 1e6) / 100,    // dfCurrent 시뮬 = 현 분양률
+      diffSiteRawVsTarget: Math.round((site.payments.reduce((s, p) => s + Number(p.totalAmount || 0), 0) - dfTargetTotal) / 1e6) / 100,
+      midPayments: mids,
+      paymentMatch,
+      monthlyRange: range,
+    };
+  });
+  console.log(JSON.stringify(out, null, 2));
+  return out;
+}
+
+function inspectSiteSheet(siteId) {
+  if (!siteId) throw new Error('siteId 인자가 필요합니다. 예: inspectSiteSheet("로제비앙")');
+  const ss = getSpreadsheet_();
+  const sheet = ss.getSheetByName(siteId);
+  if (!sheet) {
+    const result = {
+      ok: false,
+      error: `시트 '${siteId}' 없음`,
+      availableSheets: ss.getSheets().map((s) => s.getName()),
+    };
+    console.log(JSON.stringify(result, null, 2));
+    return result;
+  }
+  const lastRow = Math.min(sheet.getLastRow(), 60);
+  const lastCol = Math.min(sheet.getLastColumn(), 30);
+  const values = sheet.getRange(1, 1, lastRow, lastCol).getValues();
+  let parsed = null;
+  let parseError = null;
+  try {
+    parsed = parseSiteSheet_(sheet, siteId);
+  } catch (e) {
+    parseError = e && e.message ? e.message : String(e);
+  }
+  const result = {
+    ok: true,
+    sheetName: sheet.getName(),
+    lastRow: sheet.getLastRow(),
+    lastCol: sheet.getLastColumn(),
+    firstRowsAB: values.map((r, idx) => ({
+      row: idx + 1,
+      A: r[0], B: r[1], C: r[2], D: r[3], E: r[4], F: r[5], G: r[6], H: r[7],
+    })),
+    parsedDisplayName: parsed ? parsed.displayName : null,
+    parsedTotalUnits: parsed ? parsed.totalUnits : null,
+    parsedTypes: parsed ? parsed.types : null,
+    parsedTypePaymentCount: parsed ? parsed.typePayments.length : 0,
+    parseError,
+  };
+  console.log(JSON.stringify(result, null, 2));
+  return result;
+}
+
+function loadUnitTypes_(siteId) {
+  const sheet = getSpreadsheet_().getSheetByName(DB_SHEETS.unitTypes);
+  if (!sheet) return [];
+  return getDataRows_(sheet)
+    .filter((r) => String(r[0]) === siteId)
+    .map((r) => ({
+      typeName: String(r[1]),
+      units: Number(r[2] || 0),
+      kind: String(r[3] || '아파트') || '아파트',
+    }));
+}
+
+function loadUnitTypePayments_(siteId) {
+  const sheet = getSpreadsheet_().getSheetByName(DB_SHEETS.unitTypePayments);
+  if (!sheet) return {};
+  const result = {};
+  getDataRows_(sheet).forEach((r) => {
+    if (String(r[0]) !== siteId) return;
+    const typeName = String(r[1]);
+    const paymentName = String(r[2]);
+    if (!result[typeName]) result[typeName] = {};
+    result[typeName][paymentName] = Number(r[3] || 0);
+  });
+  return result;
+}
+
+function loadMonthlyUnitsByType_(siteId) {
+  const sheet = getSpreadsheet_().getSheetByName(DB_SHEETS.unitsByType);
+  if (!sheet) return {};
+  const result = {};
+  getDataRows_(sheet).forEach((r) => {
+    if (String(r[0]) !== siteId) return;
+    const month = normalizeMonthKey_(r[1]);
+    const typeName = String(r[2]);
+    if (!result[month]) result[month] = {};
+    result[month][typeName] = Number(r[3] || 0);
+  });
+  return result;
+}
+
+function parseCfSheet_(sheet) {
+  const values = sheet.getDataRange().getValues();
+  const months = [];
+  for (let col = COL_DATA_START - 1; col < values[0].length; col += 1) {
+    const value = values[0][col];
+    if (!value) break;
+    months.push(new Date(value));
+  }
+  const monthlySalesRates = months.map((_, idx) => Number(values[CF_ROWS.monthlySalesRate - 1][COL_DATA_START - 1 + idx] || 0));
+  return {
+    months,
+    firstMonth: months[0],
+    baseDate: values[CF_ROWS.baseDate - 1][0],
+    interestRate: Number(values[CF_ROWS.interestRate - 1][1] || 0.045),
+    monthlySalesRates,
+    salesAmount: Number(values[CF_ROWS.salesAmount - 1][COL_BUDGET - 1] || 0),
+    balconyAmount: Number(values[CF_ROWS.balconyAmount - 1][COL_BUDGET - 1] || 0),
+    acAmount: Number(values[CF_ROWS.acAmount - 1][COL_BUDGET - 1] || 0),
+    commercialAmount: Number(values[CF_ROWS.commercialAmount - 1][COL_BUDGET - 1] || 0),
+  };
+}
+
+function buildMonths_(baseDate, n) {
+  const start = new Date(baseDate);
+  start.setDate(1);
+  return Array.from({ length: n }, (_, idx) => {
+    const d = new Date(start.getFullYear(), start.getMonth() + idx, 1);
+    return formatMonth_(d);
+  });
+}
+
+function monthIndex_(targetDate, startDate) {
+  const target = new Date(targetDate);
+  const start = new Date(startDate);
+  return (target.getFullYear() - start.getFullYear()) * 12 + (target.getMonth() - start.getMonth());
+}
+
+function findBalanceMonth_(payments, startDate, n) {
+  let balanceMonth = n;
+  payments.forEach((item) => {
+    if (item.dueDate && item.name.indexOf('잔금') === 0) {
+      balanceMonth = Math.min(balanceMonth, monthIndex_(item.dueDate, startDate));
+    }
+  });
+  return balanceMonth;
+}
+
+function findLastActiveIndex_(rows) {
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    if (rows[i].units > 0 || rows[i].income > 0 || rows[i].interest > 0) return i;
+  }
+  return 0;
+}
+
+function parseDateFromText_(text) {
+  const match = text.match(/\((\d{2})\.(\d{2})\.(\d{2})\)/);
+  if (!match) return null;
+  return new Date(2000 + Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+}
+
+function isValidDate_(date) {
+  return Object.prototype.toString.call(date) === '[object Date]' && !isNaN(date.getTime());
+}
+
+function parsePaymentDueDateCell_(value) {
+  if (value === null || value === undefined || value === '') {
+    return { dueDate: null, dueDateLabel: '' };
+  }
+  if (isValidDate_(value)) {
+    return { dueDate: toDateOnly_(value), dueDateLabel: '' };
+  }
+  const text = String(value).trim();
+  if (!text) return { dueDate: null, dueDateLabel: '' };
+
+  const ymd = text.match(/^(\d{4})[-./](\d{1,2})(?:[-./](\d{1,2}))?$/);
+  if (ymd) {
+    const d = new Date(Number(ymd[1]), Number(ymd[2]) - 1, ymd[3] ? Number(ymd[3]) : 1);
+    if (isValidDate_(d)) return { dueDate: toDateOnly_(d), dueDateLabel: '' };
+  }
+
+  if (/^\d/.test(text)) {
+    const parsed = new Date(text);
+    if (isValidDate_(parsed)) return { dueDate: toDateOnly_(parsed), dueDateLabel: '' };
+  }
+
+  return { dueDate: null, dueDateLabel: text };
+}
+
+function serializePaymentDueDate_(item) {
+  if (item.dueDateLabel) return item.dueDateLabel;
+  if (item.dueDate && isValidDate_(new Date(item.dueDate))) {
+    return Utilities.formatDate(new Date(item.dueDate), Session.getScriptTimeZone(), 'yyyy-MM-dd');
+  }
+  return '';
+}
+
+function formatMonth_(date) {
+  const d = new Date(date);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+function normalizeMonthKey_(value) {
+  if (!value && value !== 0) return '';
+
+  if (Object.prototype.toString.call(value) === '[object Date]' && !isNaN(value.getTime())) {
+    return formatMonth_(value);
+  }
+
+  const text = String(value).trim();
+  const ym = text.match(/^(\d{4})[-./](\d{1,2})/);
+  if (ym) return `${ym[1]}-${String(Number(ym[2])).padStart(2, '0')}`;
+
+  const parsed = new Date(text);
+  if (!isNaN(parsed.getTime())) return formatMonth_(parsed);
+
+  return text;
+}
+
+function toDateOnly_(date) {
+  const d = new Date(date);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate());
+}
+
+function sum_(rows, key) {
+  return rows.reduce((sum, row) => sum + Number(row[key] || 0), 0);
+}
+
+function round1_(value) {
+  return Math.round(value * 10) / 10;
+}
+
+function round2_(value) {
+  return Math.round(value * 100) / 100;
+}

@@ -1,0 +1,16 @@
+# 데이터/스크린샷 (배포에 불필요)
+*.xlsx
+~$*.xlsx
+*.png
+*.jpg
+
+# 에디터/시스템
+.claude/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 백업
+*.bak
+*.tmp
