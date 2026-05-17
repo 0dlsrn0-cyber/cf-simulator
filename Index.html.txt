@@ -943,6 +943,7 @@
     let currentSiteId = null;
     const AUTH_KEY = 'cf_edit_password';
     const VIEW_AUTH_KEY = 'cf_view_authed';
+    const VIEW_PW_KEY = 'cf_view_password';
 
     function escapeAttr(value) {
       return String(value || '').replace(/'/g, "\\'").replace(/"/g, '&quot;');
@@ -1432,6 +1433,11 @@
         if (v === undefined || v === null) return;
         url.searchParams.set(k, typeof v === 'object' ? JSON.stringify(v) : String(v));
       });
+      // 잠금 비밀번호 자동 첨부 (verifyViewPassword 제외)
+      if (action !== 'verifyViewPassword' && action !== 'ping') {
+        const viewPw = sessionStorage.getItem(VIEW_PW_KEY) || '';
+        if (viewPw) url.searchParams.set('viewPassword', viewPw);
+      }
       return fetch(url.toString(), { redirect: 'follow' })
         .then((r) => r.text())
         .then((text) => {
@@ -2013,6 +2019,7 @@
           res = parseServerResponse(res, 'verifyViewPassword');
           if (res && res.ok) {
             sessionStorage.setItem(VIEW_AUTH_KEY, '1');
+            sessionStorage.setItem(VIEW_PW_KEY, pw);
             hideLockScreen();
             bootAppAfterLock();
           } else {
@@ -2048,6 +2055,7 @@
       if (next.length < 4) { errEl.textContent = '새 비밀번호는 4자 이상이어야 합니다.'; return; }
       google.script.run
         .withSuccessHandler(() => {
+          sessionStorage.setItem(VIEW_PW_KEY, next);
           closeModal('changeViewPwModal');
           alert('잠금 비밀번호가 변경되었습니다.');
         })
