@@ -1993,7 +1993,8 @@
 
     // ===== 잠금 화면 =====
     function isViewAuthed() {
-      return sessionStorage.getItem(VIEW_AUTH_KEY) === '1';
+      return sessionStorage.getItem(VIEW_AUTH_KEY) === '1'
+        && !!sessionStorage.getItem(VIEW_PW_KEY);
     }
     function showLockScreen() {
       const lock = document.getElementById('lockScreen');
