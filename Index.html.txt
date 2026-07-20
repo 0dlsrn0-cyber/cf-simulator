@@ -523,7 +523,7 @@
     }
     .type-card {
       border: 1px solid var(--line); border-radius: var(--radius);
-      border-left: 2px solid rgba(56, 189, 248, 0.35);
+      border-left: 2px solid rgba(3, 22, 53, 0.25);
       padding: 12px 14px; background: var(--surface);
       display: flex; flex-direction: column; gap: 8px;
       transition: border-color 0.15s ease, background 0.15s ease;
@@ -576,8 +576,8 @@
       position: relative;
     }
     .sanga-chip:hover {
-      border-color: rgba(255, 255, 255, 0.2);
-      background: rgba(24, 24, 27, 0.85);
+      border-color: var(--primary-soft);
+      background: var(--surface-soft);
     }
     .sanga-chip .sc-name {
       font-weight: 600; color: var(--text);
@@ -588,13 +588,13 @@
       font-family: var(--mono); font-variant-numeric: tabular-nums;
       color: var(--subtle); font-size: 10px;
     }
-    .sanga-chip--unsold { border-left: 2px solid rgba(161, 161, 170, 0.5); }
-    .sanga-chip--partial { border-left: 2px solid rgba(251, 191, 36, 0.6); background: rgba(120, 53, 15, 0.10); }
-    .sanga-chip--sold { border-left: 2px solid rgba(74, 222, 128, 0.6); background: rgba(20, 83, 45, 0.10); }
-    .sanga-chip--auto { border-left: 2px solid rgba(74, 222, 128, 0.3); opacity: 0.55; }
+    .sanga-chip--unsold { border-left: 2px solid var(--line-strong); }
+    .sanga-chip--partial { border-left: 2px solid var(--warn); background: #fff8e1; }
+    .sanga-chip--sold { border-left: 2px solid var(--success); background: #e8f5e9; }
+    .sanga-chip--auto { border-left: 2px solid #a5d6a7; opacity: 0.55; }
     .sanga-chip--auto::after {
       content: '✓'; position: absolute; right: 6px; top: 4px;
-      color: #4ade80; font-size: 10px; font-weight: 700;
+      color: var(--success); font-size: 10px; font-weight: 700;
     }
     .type-card-price {
       font-family: var(--mono); font-size: 12px; color: var(--text);
@@ -707,7 +707,7 @@
   </div>
 </header>
 <main class="app">
-  <div class="content" id="content" class="empty">데이터를 불러오는 중입니다.</div>
+  <div id="content" class="empty">데이터를 불러오는 중입니다.</div>
 </main>
 </div>
 
@@ -898,7 +898,12 @@
     const VIEW_PW_KEY = 'cf_view_password';
 
     function escapeAttr(value) {
-      return String(value || '').replace(/'/g, "\\'").replace(/"/g, '&quot;');
+      return String(value || '')
+        .replace(/\\/g, '\\\\')
+        .replace(/'/g, "\\'")
+        .replace(/"/g, '&quot;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
     }
 
     window.onerror = function(message, source, lineno, colno, error) {
@@ -907,7 +912,13 @@
     };
 
     window.onunhandledrejection = function(event) {
-      setContent(`<div class="empty">브라우저 Promise 오류: ${escapeHtml(event.reason && event.reason.message ? event.reason.message : event.reason)}</div>`);
+      const msg = event.reason && event.reason.message ? event.reason.message : event.reason;
+      const el = document.getElementById('content');
+      if (el && el.className === 'empty') {
+        setContent(`<div class="empty">브라우저 Promise 오류: ${escapeHtml(msg)}</div>`);
+      } else {
+        console.error('unhandledrejection:', event.reason);
+      }
     };
 
     function reloadData(opts) {
@@ -940,7 +951,7 @@
           clearTimeout(bootTimer);
           showError(error);
         })
-        .getWebAppDataV2();
+        .getWebAppDataV2(getViewPw_());
     }
 
     function showHome() {
@@ -1101,7 +1112,7 @@
           }
         })
         .withFailureHandler(showError)
-        .getSiteAnalysis(siteId, months, rate);
+        .getSiteAnalysis(siteId, months, rate, getViewPw_());
     }
 
     function renderAnalysis() {
@@ -1169,14 +1180,16 @@
               const hint = showSplit
                 ? `<span class="line">아파트 ${aptRate.toFixed(1)}% (${aptSold.toLocaleString()}/${aptUnits.toLocaleString()})</span><span class="line">상가 ${sangaRate.toFixed(1)}% (${sangaSold.toLocaleString()}/${sangaUnits.toLocaleString()})</span>`
                 : `${s.actualSold.toLocaleString()}세대`;
-              return kpi('금월 분양률', `${s.actualSalesRate.toLocaleString()}%`, hint);
+              return kpi('누적 분양률', `${s.actualSalesRate.toLocaleString()}%`, hint);
             })()}
             ${kpi('잔여세대', `${s.remainingUnits.toLocaleString()}세대`, `총 ${site.totalUnits.toLocaleString()}세대`)}
           </div>
           <div class="analysis-body">
             <aside class="panel glass-panel sidebar-units panel-top">
               <div class="title-row"><div class="title-group"><span class="title-accent"></span><div class="title">월별 분양세대수</div></div></div>
-              <div class="muted">미래 월 입력값은 목표치입니다.</div>
+              ${usesTypeData
+                ? '<div class="muted">타입별 데이터로 자동 집계됩니다. 수정은 상단 [타입별 분양 입력]에서 하세요.</div>'
+                : '<div class="muted">미래 월 입력값은 목표치입니다.</div>'}
               <div class="table-wrap">
                 <table class="units">
                   <thead><tr><th>월</th><th>분양세대수</th></tr></thead>
@@ -1184,14 +1197,16 @@
                     ${analysis.months.map((month, idx) => `
                       <tr>
                         <td>${month}</td>
-                        <td><input data-month="${month}" type="number" min="0" step="1" value="${analysis.monthlyUnits[idx] || 0}"></td>
+                        <td>${(canEdit && !usesTypeData)
+                          ? `<input data-month="${month}" type="number" min="0" step="1" value="${analysis.monthlyUnits[idx] || 0}">`
+                          : num(analysis.monthlyUnits[idx] || 0)}</td>
                       </tr>
                     `).join('')}
                   </tbody>
                 </table>
               </div>
               <div class="actions">
-                <button type="button" class="btn btn-brand" onclick="saveUnits()">저장</button>
+                ${(canEdit && !usesTypeData) ? `<button type="button" class="btn btn-brand" onclick="saveUnits()">저장</button>` : ''}
                 <button type="button" class="btn btn-ghost" onclick="downloadCsv()">CSV 다운로드</button>
               </div>
             </aside>
@@ -1249,7 +1264,7 @@
                 const stateText = t.isAutoFull ? '완판 가정' : (sold >= total && total > 0 ? '분양' : (sold > 0 ? '일부' : '미분양'));
                 const title = `${t.typeName} · ${num(t.unitPriceEok, 2)}억 · ${stateText} (${sold}/${total})`;
                 return `
-                  <div class="sanga-chip ${stateCls}" title="${escapeAttr(title)}">
+                  <div class="sanga-chip ${stateCls}" title="${escapeHtml(title)}">
                     <div class="sc-name">${escapeHtml(t.typeName)}</div>
                     <div class="sc-price">${num(t.unitPriceEok, 2)}억</div>
                   </div>
@@ -1262,10 +1277,10 @@
                 const auto = sangaList.filter((t) => t.isAutoFull).length;
                 const unsold = sangaList.length - sold - partial - auto;
                 return `<span class="legend">
-                  <span><span class="lg-dot" style="background:rgba(74,222,128,0.6)"></span>분양 ${sold}</span>
-                  <span><span class="lg-dot" style="background:rgba(251,191,36,0.6)"></span>일부 ${partial}</span>
-                  <span><span class="lg-dot" style="background:rgba(161,161,170,0.5)"></span>미분양 ${unsold}</span>
-                  ${auto > 0 ? `<span><span class="lg-dot" style="background:rgba(74,222,128,0.3)"></span>완판가정 ${auto}</span>` : ''}
+                  <span><span class="lg-dot" style="background:var(--success)"></span>분양 ${sold}</span>
+                  <span><span class="lg-dot" style="background:var(--warn)"></span>일부 ${partial}</span>
+                  <span><span class="lg-dot" style="background:var(--line-strong)"></span>미분양 ${unsold}</span>
+                  ${auto > 0 ? `<span><span class="lg-dot" style="background:#a5d6a7"></span>완판가정 ${auto}</span>` : ''}
                 </span>`;
               })();
               const sections = [];
@@ -1323,7 +1338,7 @@
       google.script.run
         .withSuccessHandler(loadAnalysis)
         .withFailureHandler(showError)
-        .saveMonthlyUnits(analysis.site.siteId, rows);
+        .saveMonthlyUnits(getAuthPassword(), analysis.site.siteId, rows);
     }
 
     function downloadCsv() {
@@ -1361,36 +1376,35 @@
     const APPS_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbzNVCqDcdMQQdmSoQYfCbVR4iANOn6LmoEHGY9AisHCTyTSzuZvzjoekR_Wosc_j7Lg/exec';
 
     const API_ARG_MAP = {
-      getWebAppDataV2: [],
-      getSiteAnalysis: ['siteId', 'months', 'rate'],
-      verifyPassword: ['password'],
+      getWebAppDataV2: ['viewPassword'],
+      getSiteAnalysis: ['siteId', 'months', 'rate', 'viewPassword'],
+      verifyPassword: ['password', 'viewPassword'],
       changePassword: ['currentPassword', 'newPassword'],
       verifyViewPassword: ['password'],
       changeViewPassword: ['adminPassword', 'newViewPassword'],
       saveSite: ['password', 'site', 'payments'],
       savePayments: ['password', 'siteId', 'payments'],
-      saveMonthlyUnits: ['siteId', 'rows'],
+      saveMonthlyUnits: ['password', 'siteId', 'rows'],
       saveMonthlyUnitsByType: ['password', 'siteId', 'entries'],
-      getSiteTypeData: ['siteId'],
+      getSiteTypeData: ['siteId', 'viewPassword'],
       deleteSite: ['password', 'siteId'],
       closeSite: ['password', 'siteId', 'closeMonth'],
       reopenSite: ['password', 'siteId'],
     };
 
     function callApi_(action, params) {
-      const url = new URL(APPS_SCRIPT_URL);
-      url.searchParams.set('action', action);
-      Object.keys(params || {}).forEach((k) => {
-        const v = params[k];
-        if (v === undefined || v === null) return;
-        url.searchParams.set(k, typeof v === 'object' ? JSON.stringify(v) : String(v));
-      });
-      // 잠금 비밀번호 자동 첨부 (verifyViewPassword 제외)
-      if (action !== 'verifyViewPassword' && action !== 'ping') {
+      // POST body로 전송: 비밀번호가 URL/브라우저 히스토리에 남지 않고, 긴 payload도 안전
+      const payload = Object.assign({ action }, params || {});
+      if (action !== 'verifyViewPassword' && action !== 'ping' && payload.viewPassword === undefined) {
         const viewPw = sessionStorage.getItem(VIEW_PW_KEY) || '';
-        if (viewPw) url.searchParams.set('viewPassword', viewPw);
+        if (viewPw) payload.viewPassword = viewPw;
       }
-      return fetch(url.toString(), { redirect: 'follow' })
+      return fetch(APPS_SCRIPT_URL, {
+        method: 'POST',
+        redirect: 'follow',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify(payload),
+      })
         .then((r) => r.text())
         .then((text) => {
           let json;
@@ -1451,6 +1465,12 @@
 
     function showError(error) {
       const message = error && error.message ? error.message : String(error);
+      if (message.indexOf('잠금 인증') >= 0) {
+        sessionStorage.removeItem(VIEW_AUTH_KEY);
+        sessionStorage.removeItem(VIEW_PW_KEY);
+        showLockScreen();
+        return;
+      }
       const stack = error && error.stack ? `<br><br><pre style="white-space:pre-wrap;text-align:left">${escapeHtml(error.stack)}</pre>` : '';
       setContent(`<div class="empty">오류: ${escapeHtml(message)}${stack}</div>`);
     }
@@ -1467,6 +1487,9 @@
     }
     function getAuthPassword() {
       return sessionStorage.getItem(AUTH_KEY) || '';
+    }
+    function getViewPw_() {
+      return sessionStorage.getItem(VIEW_PW_KEY) || '';
     }
     function refreshAuthUI() {
       const badge = document.getElementById('authBadge');
@@ -1521,7 +1544,7 @@
           btn.disabled = false;
           document.getElementById('authError').textContent = err && err.message ? err.message : String(err);
         })
-        .verifyPassword(pw);
+        .verifyPassword(pw, getViewPw_());
     }
     function logout() {
       sessionStorage.removeItem(AUTH_KEY);
@@ -1697,7 +1720,7 @@
               }
             })
             .withFailureHandler(showError)
-            .getWebAppDataV2();
+            .getWebAppDataV2(getViewPw_());
         })
         .withFailureHandler((err) => {
           errEl.textContent = err && err.message ? err.message : String(err);
@@ -1746,7 +1769,7 @@
           document.getElementById('typeUnitsRows').innerHTML = '';
           document.getElementById('typeUnitsError').textContent = err && err.message ? err.message : String(err);
         })
-        .getSiteTypeData(siteId);
+        .getSiteTypeData(siteId, getViewPw_());
     }
 
     function getActiveTypeUnitsKind_() {
@@ -1770,7 +1793,7 @@
     function buildTypeOptionsHtml_(selectedTypeName, kind) {
       const types = window.__currentTypeOptions || [];
       const filtered = kind ? types.filter((t) => (t.kind || '아파트') === kind) : types;
-      const opt = (t) => `<option value="${escapeAttr(t.typeName)}" ${t.typeName === selectedTypeName ? 'selected' : ''}>${escapeHtml(t.typeName)}</option>`;
+      const opt = (t) => `<option value="${escapeHtml(t.typeName)}" ${t.typeName === selectedTypeName ? 'selected' : ''}>${escapeHtml(t.typeName)}</option>`;
       return filtered.map(opt).join('');
     }
 
@@ -1792,9 +1815,9 @@
       const kind = kindOfTypeName_(typeName);
       row.setAttribute('data-kind', kind);
       row.innerHTML = `
-        <input class="tu-month" type="month" value="${escapeAttr(monthYM)}">
+        <input class="tu-month" type="month" value="${escapeHtml(monthYM)}">
         <select class="tu-type" onchange="onTypeUnitsTypeChange_(this)">${buildTypeOptionsHtml_(typeName, kind)}</select>
-        <input class="tu-units" type="number" min="0" step="1" value="${escapeAttr(units)}" placeholder="세대수">
+        <input class="tu-units" type="number" min="0" step="1" value="${escapeHtml(units)}" placeholder="세대수">
         <div class="del"><button type="button" class="btn btn-ghost btn-sm" onclick="this.closest('.type-units-row').remove()">✕</button></div>
       `;
       container.appendChild(row);
@@ -1883,6 +1906,11 @@
         units: Number(row.querySelector('.tu-units').value || 0),
       })).filter((e) => e.month && e.typeName && e.units > 0);
 
+      if (entries.length === 0) {
+        const ok = confirm('입력된 행이 없습니다.\n저장하면 이 현장의 타입별 분양 데이터가 모두 삭제되고, 모든 타입이 100% 완판 가정으로 계산됩니다.\n계속하시겠습니까?');
+        if (!ok) return;
+      }
+
       google.script.run
         .withSuccessHandler(() => {
           closeModal('typeUnitsModal');
@@ -1896,10 +1924,9 @@
 
     function closeCurrentSite() {
       if (!analysis || !analysis.site) return;
+      if (!isAuthed()) { openAuthModal(); return; }
       const siteName = analysis.site.displayName;
-      const pw = prompt(`현장 '${siteName}'을(를) 종료하시겠습니까?\n종료된 현장은 더 이상 중도금이자가 계산되지 않습니다.\n\n관리자 비밀번호를 입력하세요:`);
-      if (pw === null) return;
-      if (!pw) { alert('비밀번호를 입력하세요.'); return; }
+      if (!confirm(`현장 '${siteName}'을(를) 종료하시겠습니까?\n종료된 현장은 더 이상 중도금이자가 계산되지 않습니다.`)) return;
       google.script.run
         .withSuccessHandler(() => {
           alert(`'${siteName}' 현장이 종료되었습니다.`);
@@ -1908,15 +1935,14 @@
         .withFailureHandler((err) => {
           alert(err && err.message ? err.message : String(err));
         })
-        .closeSite(pw, analysis.site.siteId, '');
+        .closeSite(getAuthPassword(), analysis.site.siteId, '');
     }
 
     function reopenCurrentSite() {
       if (!analysis || !analysis.site) return;
+      if (!isAuthed()) { openAuthModal(); return; }
       const siteName = analysis.site.displayName;
-      const pw = prompt(`현장 '${siteName}' 종료를 해제하시겠습니까?\n\n관리자 비밀번호를 입력하세요:`);
-      if (pw === null) return;
-      if (!pw) { alert('비밀번호를 입력하세요.'); return; }
+      if (!confirm(`현장 '${siteName}' 종료를 해제하시겠습니까?`)) return;
       google.script.run
         .withSuccessHandler(() => {
           alert(`'${siteName}' 현장이 다시 활성화되었습니다.`);
@@ -1925,7 +1951,7 @@
         .withFailureHandler((err) => {
           alert(err && err.message ? err.message : String(err));
         })
-        .reopenSite(pw, analysis.site.siteId);
+        .reopenSite(getAuthPassword(), analysis.site.siteId);
     }
 
     function deleteCurrentSite() {

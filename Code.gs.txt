@@ -93,13 +93,13 @@ function apiHandle_(e) {
         break;
       case 'getAppData':
       case 'getWebAppDataV2':
-        result = getWebAppDataV2();
+        result = getWebAppDataV2(String(arg('viewPassword') || ''));
         break;
       case 'getSiteAnalysis':
-        result = getSiteAnalysis(String(arg('siteId') || ''), Number(arg('months') || 72), Number(arg('rate') || 0));
+        result = getSiteAnalysis(String(arg('siteId') || ''), Number(arg('months') || 72), Number(arg('rate') || 0), String(arg('viewPassword') || ''));
         break;
       case 'verifyPassword':
-        result = verifyPassword(String(arg('password') || ''));
+        result = verifyPassword(String(arg('password') || ''), String(arg('viewPassword') || ''));
         break;
       case 'changePassword':
         result = changePassword(String(arg('currentPassword') || ''), String(arg('newPassword') || ''));
@@ -123,7 +123,7 @@ function apiHandle_(e) {
       }
       case 'saveMonthlyUnits': {
         const rows = body.rows ? body.rows : (params.rows ? JSON.parse(params.rows) : []);
-        result = saveMonthlyUnits(String(arg('siteId') || ''), rows);
+        result = saveMonthlyUnits(String(arg('password') || ''), String(arg('siteId') || ''), rows);
         break;
       }
       case 'saveMonthlyUnitsByType': {
@@ -132,7 +132,7 @@ function apiHandle_(e) {
         break;
       }
       case 'getSiteTypeData':
-        result = getSiteTypeData(String(arg('siteId') || ''));
+        result = getSiteTypeData(String(arg('siteId') || ''), String(arg('viewPassword') || ''));
         break;
       case 'deleteSite':
         result = deleteSite(String(arg('password') || ''), String(arg('siteId') || ''));
@@ -162,6 +162,7 @@ function ping() {
 }
 
 function debugEnvironment() {
+  assertEditorOnly_();
   const result = {
     ok: false,
     activeSpreadsheetName: '',
@@ -191,6 +192,7 @@ function debugEnvironment() {
 }
 
 function testGetAppData() {
+  assertEditorOnly_();
   let result;
   try {
     const data = getAppData();
@@ -212,7 +214,8 @@ function testGetAppData() {
 }
 
 function testWebAppDataV2() {
-  const raw = getWebAppDataV2();
+  assertEditorOnly_();
+  const raw = getWebAppDataV2(getViewPassword_());
   const parsed = JSON.parse(raw);
   const result = {
     ok: true,
@@ -226,6 +229,7 @@ function testWebAppDataV2() {
 }
 
 function setupSheets() {
+  assertEditorOnly_();
   const ss = getSpreadsheet_();
   Object.keys(HEADERS).forEach((sheetName) => {
     const sheet = getOrCreateSheet_(ss, sheetName);
@@ -238,6 +242,7 @@ function setupSheets() {
 }
 
 function initSettings() {
+  assertEditorOnly_();
   const sheet = ensureSettingsSheet_();
   const result = {
     ok: true,
@@ -266,16 +271,22 @@ function ensureSettingsSheet_() {
 }
 
 function getEditPassword_() {
-  const ss = getSpreadsheet_();
-  const sheet = ss.getSheetByName(DB_SHEETS.settings);
+  const cache = CacheService.getScriptCache();
+  const cached = cache.get('cache_editPassword');
+  if (cached !== null) return cached;
+  let value = '';
+  const sheet = getSpreadsheet_().getSheetByName(DB_SHEETS.settings);
   if (sheet) {
     const row = getDataRows_(sheet).find((r) => String(r[0]) === SETTING_KEY_PASSWORD);
     if (row && row[1] !== '' && row[1] !== null && row[1] !== undefined) {
-      return String(row[1]);
+      value = String(row[1]);
     }
   }
-  const stored = PropertiesService.getScriptProperties().getProperty('EDIT_PASSWORD');
-  return stored || DEFAULT_EDIT_PASSWORD;
+  if (!value) {
+    value = PropertiesService.getScriptProperties().getProperty('EDIT_PASSWORD') || DEFAULT_EDIT_PASSWORD;
+  }
+  cache.put('cache_editPassword', value, 300);
+  return value;
 }
 
 function setEditPassword_(password) {
@@ -288,10 +299,15 @@ function setEditPassword_(password) {
     sheet.appendRow([SETTING_KEY_PASSWORD, password]);
   }
   PropertiesService.getScriptProperties().setProperty('EDIT_PASSWORD', password);
+  CacheService.getScriptCache().put('cache_editPassword', String(password), 300);
 }
 
-function verifyPassword(password) {
-  return { ok: String(password || '') === getEditPassword_() };
+function verifyPassword(password, viewPassword) {
+  requireView_(viewPassword);
+  assertNotLocked_();
+  const ok = String(password || '') === getEditPassword_();
+  recordPwAttempt_(ok);
+  return { ok };
 }
 
 function changePassword(currentPassword, newPassword) {
@@ -310,17 +326,59 @@ function requireAuth_(password) {
   }
 }
 
+function requireView_(viewPassword) {
+  if (String(viewPassword || '') !== getViewPassword_()) {
+    throw new Error('잠금 인증이 필요합니다. 새로고침 후 잠금 비밀번호를 다시 입력하세요.');
+  }
+}
+
+// 웹앱(익명) 경로에서는 activeUser 이메일이 비어 있어 차단되고,
+// 소유자가 Apps Script 편집기에서 실행할 때만 통과한다.
+function assertEditorOnly_() {
+  const email = Session.getActiveUser().getEmail();
+  if (!email) {
+    throw new Error('이 함수는 Apps Script 편집기에서만 실행할 수 있습니다.');
+  }
+}
+
+function assertNotLocked_() {
+  const fails = Number(CacheService.getScriptCache().get('cache_pwFails') || 0);
+  if (fails >= 10) {
+    throw new Error('비밀번호 시도 횟수를 초과했습니다. 10분 후 다시 시도하세요.');
+  }
+}
+
+function recordPwAttempt_(ok) {
+  const cache = CacheService.getScriptCache();
+  if (ok) {
+    cache.remove('cache_pwFails');
+    return;
+  }
+  const fails = Number(cache.get('cache_pwFails') || 0) + 1;
+  cache.put('cache_pwFails', String(fails), 600);
+}
+
+function numOr_(value, fallback) {
+  if (value === '' || value === null || value === undefined) return fallback;
+  const n = Number(value);
+  return isNaN(n) ? fallback : n;
+}
+
 function getViewPassword_() {
-  ensureSettingsSheet_();
-  const ss = getSpreadsheet_();
-  const sheet = ss.getSheetByName(DB_SHEETS.settings);
+  const cache = CacheService.getScriptCache();
+  const cached = cache.get('cache_viewPassword');
+  if (cached !== null) return cached;
+  let value = '';
+  const sheet = getSpreadsheet_().getSheetByName(DB_SHEETS.settings);
   if (sheet) {
     const row = getDataRows_(sheet).find((r) => String(r[0]) === SETTING_KEY_VIEW_PASSWORD);
     if (row && row[1] !== '' && row[1] !== null && row[1] !== undefined) {
-      return String(row[1]);
+      value = String(row[1]);
     }
   }
-  return DEFAULT_VIEW_PASSWORD;
+  if (!value) value = DEFAULT_VIEW_PASSWORD;
+  cache.put('cache_viewPassword', value, 300);
+  return value;
 }
 
 function setViewPassword_(password) {
@@ -332,10 +390,14 @@ function setViewPassword_(password) {
   } else {
     sheet.appendRow([SETTING_KEY_VIEW_PASSWORD, password]);
   }
+  CacheService.getScriptCache().put('cache_viewPassword', String(password), 300);
 }
 
 function verifyViewPassword(password) {
-  return { ok: String(password || '') === getViewPassword_() };
+  assertNotLocked_();
+  const ok = String(password || '') === getViewPassword_();
+  recordPwAttempt_(ok);
+  return { ok };
 }
 
 function changeViewPassword(adminPassword, newViewPassword) {
@@ -359,22 +421,29 @@ function saveSite(password, site, payments) {
   const isNew = !siteId;
   if (isNew) siteId = generateSiteId_(siteSheet, site.displayName || '');
 
+  const existing = getDataRows_(siteSheet);
+  const idx = existing.findIndex((r) => String(r[0]) === siteId);
+
+  // closedAt: 편집 payload에 없으면 기존 값 유지 (편집 저장 시 종료 상태가 풀리는 것 방지)
+  const colClosedAt = HEADERS.Sites.indexOf('closedAt');
+  const closedAt = (site && site.closedAt !== undefined && site.closedAt !== null)
+    ? String(site.closedAt)
+    : (idx >= 0 ? String(existing[idx][colClosedAt] || '') : '');
+
   const row = [
     siteId,
     String((site && site.displayName) || siteId),
     site && site.baseDate ? toDateOnly_(new Date(site.baseDate)) : new Date(),
     Number((site && site.totalUnits) || 0),
-    Number((site && site.interestRate) || 0.045),
+    numOr_(site && site.interestRate, 0.045),
     Number((site && site.salesAmount) || 0),
     Number((site && site.balconyAmount) || 0),
     Number((site && site.acAmount) || 0),
     Number((site && site.commercialAmount) || 0),
     Number((site && site.interestRateSanga) || 0),
-    (site && site.closedAt) ? String(site.closedAt) : '',
+    closedAt,
   ];
 
-  const existing = getDataRows_(siteSheet);
-  const idx = existing.findIndex((r) => String(r[0]) === siteId);
   if (idx >= 0) {
     siteSheet.getRange(idx + 2, 1, 1, row.length).setValues([row]);
   } else {
@@ -483,6 +552,7 @@ function generateSiteId_(siteSheet, displayName) {
 }
 
 function importConvertedWorkbook() {
+  assertEditorOnly_();
   const ss = getSpreadsheet_();
   setupSheets();
 
@@ -542,6 +612,11 @@ function importConvertedWorkbook() {
 }
 
 function getAppData() {
+  assertEditorOnly_();
+  return getAppData_();
+}
+
+function getAppData_() {
   const sites = loadSites_();
   const allUnits = loadAllMonthlyUnits_();
   const allTypes = loadAllUnitTypes_();
@@ -634,7 +709,7 @@ function filterMonthlyByType_(monthlyByType, predicate) {
 function serializeSiteWithSummary_(site, ctx, todayMonth) {
   const base = serializeSite_(site);
   const months = buildMonths_(site.baseDate, 72);
-  const interestRate = site.interestRate || 0.045;
+  const interestRate = numOr_(site.interestRate, 0.045);
   let totalIncomeFull = site.payments.reduce((s, p) => s + Number(p.totalAmount || 0), 0);
 
   let actualSold = 0;
@@ -723,8 +798,9 @@ function serializeSiteWithSummary_(site, ctx, todayMonth) {
   };
 }
 
-function getWebAppDataV2() {
-  const result = getAppData();
+function getWebAppDataV2(viewPassword) {
+  requireView_(viewPassword);
+  const result = getAppData_();
   console.log(JSON.stringify({
     ok: true,
     fn: 'getWebAppDataV2',
@@ -735,7 +811,8 @@ function getWebAppDataV2() {
   return JSON.stringify(result);
 }
 
-function getSiteAnalysis(siteId, nMonths, interestRate) {
+function getSiteAnalysis(siteId, nMonths, interestRate, viewPassword) {
+  requireView_(viewPassword);
   const sites = loadSites_();
   const site = sites.find((item) => item.siteId === siteId);
   if (!site) throw new Error('현장을 찾을 수 없습니다.');
@@ -868,7 +945,7 @@ function saveMonthlyUnitsByType(password, siteId, entries) {
   requireAuth_(password);
   if (!siteId) throw new Error('현장 ID가 필요합니다.');
   const ss = getSpreadsheet_();
-  ensureTypeSheets();
+  ensureTypeSheets_();
   const sheet = ss.getSheetByName(DB_SHEETS.unitsByType);
   const targetId = String(siteId);
   const kept = getDataRows_(sheet).filter((r) => String(r[0]) !== targetId);
@@ -881,7 +958,8 @@ function saveMonthlyUnitsByType(password, siteId, entries) {
   return { ok: true, rowsSaved: next.length };
 }
 
-function getSiteTypeData(siteId) {
+function getSiteTypeData(siteId, viewPassword) {
+  requireView_(viewPassword);
   if (!siteId) throw new Error('현장 ID가 필요합니다.');
   const types = loadUnitTypes_(siteId);
   const monthlyByType = loadMonthlyUnitsByType_(siteId);
@@ -894,12 +972,14 @@ function getSiteTypeData(siteId) {
   return JSON.stringify({ types, entries });
 }
 
-function saveMonthlyUnits(siteId, rows) {
+function saveMonthlyUnits(password, siteId, rows) {
+  requireAuth_(password);
+  if (!siteId) throw new Error('현장 ID가 필요합니다.');
+  const targetId = String(siteId);
   const ss = getSpreadsheet_();
-  const sheet = ss.getSheetByName(DB_SHEETS.units);
-  const existing = getDataRows_(sheet);
-  const kept = existing.filter((row) => row[0] !== siteId);
-  const nextRows = kept.concat((rows || []).map((row) => [siteId, row.month, Number(row.units || 0)]));
+  const sheet = getOrCreateSheet_(ss, DB_SHEETS.units);
+  const kept = getDataRows_(sheet).filter((row) => String(row[0]) !== targetId);
+  const nextRows = kept.concat((rows || []).map((row) => [targetId, row.month, Number(row.units || 0)]));
 
   sheet.clearContents();
   sheet.getRange(1, 1, 1, HEADERS.MonthlyUnits.length).setValues([HEADERS.MonthlyUnits]);
@@ -934,11 +1014,11 @@ function getDataRows_(sheet) {
 function loadSites_() {
   const ss = getSpreadsheet_();
   const siteSheet = ss.getSheetByName(DB_SHEETS.sites);
+  if (!siteSheet) return [];
   const paymentSheet = ss.getSheetByName(DB_SHEETS.payments);
-  if (!siteSheet || !paymentSheet) return [];
 
   const paymentsBySite = {};
-  getDataRows_(paymentSheet).forEach((row) => {
+  (paymentSheet ? getDataRows_(paymentSheet) : []).forEach((row) => {
     const item = {
       siteId: String(row[0]),
       name: String(row[1] || ''),
@@ -956,7 +1036,7 @@ function loadSites_() {
     displayName: String(row[1] || row[0]),
     baseDate: new Date(row[2]),
     totalUnits: Number(row[3] || 0),
-    interestRate: Number(row[4] || 0.045),
+    interestRate: numOr_(row[4], 0.045),
     salesAmount: Number(row[5] || 0),
     balconyAmount: Number(row[6] || 0),
     acAmount: Number(row[7] || 0),
@@ -989,6 +1069,7 @@ function loadMonthlyUnits_(siteId) {
 }
 
 function testMonthlyUnits(siteId) {
+  assertEditorOnly_();
   const sites = loadSites_();
   const targetSiteId = siteId || (sites[0] && sites[0].siteId);
   const units = targetSiteId ? loadMonthlyUnits_(targetSiteId) : {};
@@ -1053,6 +1134,9 @@ function simulateWithTypeUnits_(site, monthlyByType, unitTypes, paymentsByType, 
   };
   const aptTypeCapSum = typeNames.filter((t) => typeKind[t] !== '상가').reduce((s, t) => s + (typeCap[t] || 0), 0);
   const sangaTypeCapSum = typeNames.filter((t) => typeKind[t] === '상가').reduce((s, t) => s + (typeCap[t] || 0), 0);
+
+  // 차수별 타입 단가를 한 번만 계산해 수입·이자 계산이 같은 값을 쓰도록 한다
+  const amountsByItem = new Map();
   site.payments.forEach((item) => {
     const isCommercialItem = String(item.name || '').indexOf('상가-') === 0;
     const amountByType = {};
@@ -1074,6 +1158,11 @@ function simulateWithTypeUnits_(site, monthlyByType, unitTypes, paymentsByType, 
         });
       }
     }
+    amountsByItem.set(item, amountByType);
+  });
+
+  site.payments.forEach((item) => {
+    const amountByType = amountsByItem.get(item);
 
     if (item.name.indexOf('계약금') >= 0 && !item.isDeferred && !item.dueDate) {
       typeNames.forEach((t) => {
@@ -1084,7 +1173,6 @@ function simulateWithTypeUnits_(site, monthlyByType, unitTypes, paymentsByType, 
       });
       return;
     }
-    if (item.name.indexOf('계약금') >= 0 && !item.isDeferred) return;
 
     let idx;
     if (!item.dueDate) {
@@ -1100,7 +1188,10 @@ function simulateWithTypeUnits_(site, monthlyByType, unitTypes, paymentsByType, 
     }
   });
 
-  const balanceMonth = findBalanceMonth_(site.payments, site.baseDate, n);
+  // 잔금월: 아파트/상가를 분리해 각 대출 잔액을 각자의 잔금월까지만 이자 계산
+  const balanceMonthApt = findBalanceMonth_(site.payments, site.baseDate, n, 'apt');
+  const balanceMonthSangaOwn = findBalanceMonth_(site.payments, site.baseDate, n, 'sanga');
+  const balanceMonthSanga = balanceMonthSangaOwn < n ? balanceMonthSangaOwn : balanceMonthApt;
   const midItems = site.payments
     .filter((item) => item.name.indexOf('중도금') >= 0)
     .sort((a, b) => (a.dueDate ? a.dueDate.getTime() : 0) - (b.dueDate ? b.dueDate.getTime() : 0));
@@ -1120,22 +1211,23 @@ function simulateWithTypeUnits_(site, monthlyByType, unitTypes, paymentsByType, 
         if (dueIdx < 0) dueIdx = 0;
       }
       if (dueIdx === m) {
+        const amountByType = amountsByItem.get(item) || {};
         typeNames.forEach((t) => {
-          const amt = Number((paymentsByType[t] && paymentsByType[t][item.name]) || 0);
-          const add = cumulativeByType[t][m] * amt;
+          const add = cumulativeByType[t][m] * Number(amountByType[t] || 0);
           if (typeKind[t] === '상가') outstandingSanga += add;
           else outstandingApt += add;
         });
       }
     });
     const isClosed = closedIdx >= 0 && m > closedIdx;
-    if (m <= balanceMonth && !isClosed) {
-      interest[m] = (outstandingApt * interestRate + outstandingSanga * interestRateSanga) / 12;
+    if (!isClosed) {
+      let monthInterest = 0;
+      if (m <= balanceMonthApt) monthInterest += outstandingApt * interestRate / 12;
+      if (m <= balanceMonthSanga) monthInterest += outstandingSanga * interestRateSanga / 12;
+      interest[m] = monthInterest;
     }
-    if (m === balanceMonth || (closedIdx >= 0 && m === closedIdx)) {
-      outstandingApt = 0;
-      outstandingSanga = 0;
-    }
+    if (m === balanceMonthApt || (closedIdx >= 0 && m === closedIdx)) outstandingApt = 0;
+    if (m === balanceMonthSanga || (closedIdx >= 0 && m === closedIdx)) outstandingSanga = 0;
   }
 
   const monthlyUnitsTotal = months.map((_, idx) =>
@@ -1175,7 +1267,6 @@ function simulateWithMonthlyUnits_(site, monthlyUnits, interestRate, months) {
       monthlyUnits.forEach((units, idx) => income[idx] += units * perUnit);
       return;
     }
-    if (item.name.indexOf('계약금') >= 0 && !item.isDeferred) return;
     let idx;
     if (!item.dueDate) {
       idx = 0;
@@ -1446,6 +1537,11 @@ function parseCommercialSection_(values, startRow, aptSchedule, lastCol) {
 }
 
 function ensureTypeSheets() {
+  assertEditorOnly_();
+  return ensureTypeSheets_();
+}
+
+function ensureTypeSheets_() {
   const ss = getSpreadsheet_();
   [DB_SHEETS.unitTypes, DB_SHEETS.unitTypePayments, DB_SHEETS.unitsByType].forEach((name) => {
     let sheet = ss.getSheetByName(name);
@@ -1462,8 +1558,9 @@ function ensureTypeSheets() {
 }
 
 function importUnitTypes() {
+  assertEditorOnly_();
   const ss = getSpreadsheet_();
-  ensureTypeSheets();
+  ensureTypeSheets_();
 
   const sites = loadSites_();
   const candidateSiteIds = sites.map((s) => s.siteId);
@@ -1583,6 +1680,7 @@ function mergeCommercialPaymentItems_(commercialBySite) {
 }
 
 function clearImportedTypes() {
+  assertEditorOnly_();
   const ss = getSpreadsheet_();
   [DB_SHEETS.unitTypes, DB_SHEETS.unitTypePayments].forEach((name) => {
     const sheet = ss.getSheetByName(name);
@@ -1596,6 +1694,7 @@ function clearImportedTypes() {
 }
 
 function listSheets() {
+  assertEditorOnly_();
   const ss = getSpreadsheet_();
   const names = ss.getSheets().map((s) => ({
     name: s.getName(),
@@ -1621,6 +1720,7 @@ function listSheets() {
 }
 
 function diagnoseSite(siteId) {
+  assertEditorOnly_();
   const sites = loadSites_();
   const targets = siteId ? sites.filter((s) => s.siteId === siteId) : sites;
   const todayMonth = formatMonth_(new Date());
@@ -1652,6 +1752,7 @@ function diagnoseSite(siteId) {
 }
 
 function inspectMissing() {
+  assertEditorOnly_();
   const targets = ['양주11', '양주12', '브레인2', '동래사적'];
   const results = targets.map((siteId) => {
     try {
@@ -1666,6 +1767,7 @@ function inspectMissing() {
 }
 
 function inspectMonthlyEntries() {
+  assertEditorOnly_();
   const targets = ['용인고림', '브레인6'];
   const result = targets.map((siteId) => {
     const data = loadMonthlyUnitsByType_(siteId) || {};
@@ -1683,6 +1785,7 @@ function inspectMonthlyEntries() {
 }
 
 function clearMonthlyEntriesFor(siteId) {
+  assertEditorOnly_();
   const ss = getSpreadsheet_();
   const sheet = ss.getSheetByName(DB_SHEETS.unitsByType);
   if (!sheet) return { ok: false, error: 'MonthlyUnitsByType 시트가 없습니다.' };
@@ -1701,6 +1804,7 @@ function clearMonthlyEntriesYonginGorim() { return clearMonthlyEntriesFor('용�
 function clearMonthlyEntriesBrain6() { return clearMonthlyEntriesFor('브레인6'); }
 
 function inspectInterest() {
+  assertEditorOnly_();
   const sites = loadSites_();
   const todayMonth = formatMonth_(new Date());
   const out = sites.map((site) => {
@@ -1776,6 +1880,7 @@ function inspectInterest() {
 }
 
 function inspectSiteSheet(siteId) {
+  assertEditorOnly_();
   if (!siteId) throw new Error('siteId 인자가 필요합니다. 예: inspectSiteSheet("로제비앙")');
   const ss = getSpreadsheet_();
   const sheet = ss.getSheetByName(siteId);
@@ -1894,12 +1999,17 @@ function monthIndex_(targetDate, startDate) {
   return (target.getFullYear() - start.getFullYear()) * 12 + (target.getMonth() - start.getMonth());
 }
 
-function findBalanceMonth_(payments, startDate, n) {
+function findBalanceMonth_(payments, startDate, n, kind) {
+  // kind 'sanga': '상가-' 항목만 / 그 외: 아파트(비'상가-') 항목만.
+  // 이름에 '잔금'이 포함되고 '계약금'은 포함되지 않는 항목을 잔금으로 본다 ('상가-잔금'도 인식).
+  const wantSanga = kind === 'sanga';
   let balanceMonth = n;
   payments.forEach((item) => {
-    if (item.dueDate && item.name.indexOf('잔금') === 0) {
-      balanceMonth = Math.min(balanceMonth, monthIndex_(item.dueDate, startDate));
-    }
+    if (!item.dueDate) return;
+    const name = String(item.name || '');
+    if (name.indexOf('잔금') < 0 || name.indexOf('계약금') >= 0) return;
+    if ((name.indexOf('상가-') === 0) !== wantSanga) return;
+    balanceMonth = Math.min(balanceMonth, monthIndex_(item.dueDate, startDate));
   });
   return balanceMonth;
 }
